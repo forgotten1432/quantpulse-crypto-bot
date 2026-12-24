@@ -1,0 +1,25 @@
+{
+  "name": "quantpulse-crypto-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-improving multi-timeframe technical analysis and paper-trading crypto bot with walk-forward validation",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "vite",
+    "build": "vite build",
+    "bot:cli": "node src/cli-runner.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "firebase-admin": "^13.2.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "firebase": "^11.4.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "vite": "^6.2.0"
+  }
+}

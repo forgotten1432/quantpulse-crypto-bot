@@ -1,0 +1,218 @@
+rules_version = '2';
+
+// ===============================================================
+// QuantPulse Crypto Paper Trading Bot — Firestore Security Rules
+// ===============================================================
+//
+// Security Architecture:
+//   - All writes (create, update, delete) across all collections are
+//     performed exclusively by the trusted Express backend (server.js
+//     and src/paperEngine.js) via Firebase Admin SDK after verifying
+//     the caller's Firebase Auth ID token with adminAuth.verifyIdToken().
+//   - Direct client writes are unconditionally denied (`if false;`) on
+//     every collection so clients cannot forge balances, alter PAPER-mode
+//     safety locks, fabricate PnL/trade history, or pollute schemas.
+//   - Client reads (Firebase Web SDK in src/client/App.jsx) are strictly
+//     gated on Firebase Authentication and owner isolation (`ownerId`).
+//
+// ===============================================================
+// Assumed Data Model (matches firebase-blueprint.json & paperEngine.js)
+// ===============================================================
+//
+// Collection: /botConfigs/{ownerId}
+// Document ID: Firebase Auth UID (`ownerId`)
+// Fields:
+//   - ownerId: string (required, max 128 chars, immutable) - Firebase Auth UID of the owner
+//   - botName: string (required, max 80 chars) - Display name for the paper trading bot
+//   - status: string (required, enum: ['ACTIVE', 'PAUSED']) - Bot operating mode
+//   - tradingMode: string (required, enum: ['PAPER']) - Safety-locked paper mode
+//   - exchange: string (required, enum: ['binance']) - Primary market data exchange
+//   - symbols: list<string> (required, pattern: ^[A-Z0-9]{2,12}USDT$) - Tracked crypto spot pairs
+//   - timeframes: list<string> (required, enum items: ['15m', '1h', '4h', '1d']) - MTF intervals
+//   - initialCapitalUsd: number (required) - Starting virtual paper-trading capital in USD
+//   - cashUsd: number (required) - Available virtual cash balance in USD
+//   - riskPerTradePct: number (required, 0.25..5.0) - Percent of equity risked per trade
+//   - maxOpenPositions: int (required, 1..10) - Max concurrent open paper positions
+//   - maxDrawdownLimitPct: number (required, 5..40) - Circuit breaker drawdown limit %
+//   - minRiskReward: number (required) - Minimum reward-to-risk ratio
+//   - minConfidenceScore: number (required, 45..95) - Minimum technical confidence threshold
+//   - targetEvaluationDays: int (required) - Target evaluation horizon in days (default 365)
+//   - autoLearnEnabled: bool (required) - Overfitting-guarded auto-learning toggle
+//   - strategyVersion: int (required) - Current strategy parameter version
+//   - weights: map (optional) - Active technical module weights
+//   - regimeMultipliers: map (optional) - Per-regime adaptive scaling factors
+//   - startedAt: string (required, ISO 8601) - Paper-trading evaluation start timestamp
+//   - lastScanAt: string (optional, ISO 8601) - Latest market scan timestamp
+//   - updatedAt: string (required, ISO 8601) - Last update timestamp
+//
+// Collection: /paperPositions/{positionId}
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - ownerId: string (required, max 128 chars, immutable) - Owner Firebase Auth UID
+//   - symbol: string (required, pattern: ^[A-Z0-9]{2,12}USDT$) - Crypto spot pair
+//   - side: string (required, enum: ['LONG', 'SHORT']) - Position direction
+//   - status: string (required, enum: ['OPEN', 'CLOSED']) - Position lifecycle state
+//   - entryPrice: number (required) - Simulated entry fill price
+//   - currentPrice: number (required) - Latest mark-to-market price
+//   - exitPrice: number (optional) - Simulated exit fill price when CLOSED
+//   - quantity: number (required) - Asset quantity
+//   - notionalUsd: number (required) - Position notional value in USD
+//   - stopLoss: number (required) - Initial stop-loss level
+//   - takeProfit: number (required) - Take-profit target level
+//   - trailingStop: number (optional) - Active trailing stop level
+//   - atrAtEntry: number (optional) - ATR distance at entry
+//   - feeUsd: number (required) - Cumulative simulated exchange fees in USD
+//   - slippageUsd: number (optional) - Cumulative simulated slippage in USD
+//   - pnlUsd: number (required) - Net realized or unrealized PnL in USD
+//   - pnlPct: number (required) - Net PnL percentage
+//   - rMultiple: number (required) - Realized/unrealized R-multiple
+//   - regime: string (required, enum: ['TRENDING_UP', 'TRENDING_DOWN', 'RANGING', 'HIGH_VOLATILITY'])
+//   - confidenceScore: number (required) - Signal confidence score at entry
+//   - signalBreakdown: map (optional) - Per-module score breakdown
+//   - entryReasons: list<string> (optional, item max 200 chars) - Entry rationale tags
+//   - exitReason: string (optional, max 120 chars) - Exit rationale
+//   - strategyVersion: int (required) - Strategy version active at entry
+//   - openedAt: string (required, ISO 8601) - Position open timestamp
+//   - closedAt: string (optional, ISO 8601) - Position close timestamp
+//
+// Collection: /marketSignals/{signalId}
+// Document ID: `{ownerId}_{symbol}`
+// Fields:
+//   - ownerId: string (required, max 128 chars, immutable) - Owner Firebase Auth UID
+//   - symbol: string (required, pattern: ^[A-Z0-9]{2,12}USDT$) - Crypto spot pair
+//   - price: number (required) - Spot price at scan time
+//   - change24hPct: number (optional) - 24-hour price change %
+//   - regime: string (required, enum: ['TRENDING_UP', 'TRENDING_DOWN', 'RANGING', 'HIGH_VOLATILITY'])
+//   - action: string (required, enum: ['BUY', 'SELL', 'HOLD']) - Directional action
+//   - compositeScore: number (required) - Composite technical score
+//   - confidenceScore: number (required) - Signal confidence score
+//   - indicators: map (optional) - Technical indicator values
+//   - moduleScores: map (optional) - Per-module scores
+//   - timeframeAlignment: map (optional) - Multi-timeframe directional alignment
+//   - supportResistance: map (optional) - Support and resistance levels
+//   - tradePlan: map (optional) - Computed ATR stop-loss/take-profit plan
+//   - reasons: list<string> (optional, item max 200 chars) - Technical rationale items
+//   - strategyVersion: int (required) - Strategy version used for analysis
+//   - createdAt: string (required, ISO 8601) - Signal snapshot timestamp
+//
+// Collection: /learningCycles/{cycleId}
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - ownerId: string (required, max 128 chars, immutable) - Owner Firebase Auth UID
+//   - cycleNumber: int (required) - Sequential cycle number per owner
+//   - type: string (required, enum: ['EXPERIENCE_UPDATE', 'WALK_FORWARD_OPTIMIZATION'])
+//   - symbol: string (optional, max 24 chars) - Target symbol or 'PORTFOLIO'
+//   - sampleSize: int (required) - Number of trades/candles evaluated
+//   - inSampleMetrics: map (optional) - In-sample performance metrics
+//   - outOfSampleMetrics: map (optional) - Out-of-sample verification metrics
+//   - overfitPassed: bool (required) - Whether overfitting guard passed
+//   - applied: bool (required) - Whether updated weights were applied
+//   - previousVersion: int (optional) - Strategy version before cycle
+//   - newVersion: int (optional) - Strategy version after cycle
+//   - previousWeights: map (optional) - Previous technical module weights
+//   - newWeights: map (optional) - Candidate/applied technical module weights
+//   - summary: string (required, max 600 chars) - Human-readable cycle summary
+//   - createdAt: string (required, ISO 8601) - Cycle completion timestamp
+//
+// Collection: /equitySnapshots/{snapshotId}
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - ownerId: string (required, max 128 chars, immutable) - Owner Firebase Auth UID
+//   - equityUsd: number (required) - Total virtual portfolio equity in USD
+//   - cashUsd: number (required) - Available virtual cash in USD
+//   - unrealizedPnlUsd: number (required) - Open position unrealized PnL in USD
+//   - realizedPnlUsd: number (required) - Cumulative closed realized PnL in USD
+//   - drawdownPct: number (required) - Current drawdown percentage
+//   - openPositionsCount: int (required) - Number of open positions
+//   - totalClosedTrades: int (required) - Cumulative closed trade count
+//   - winRatePct: number (optional) - Historical closed-trade win rate %
+//   - recordedAt: string (required, ISO 8601) - Snapshot timestamp
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// Collection                     | Unauth | Auth Owner                          | Auth Non-Owner | Server (Admin SDK)
+// -------------------------------|--------|-------------------------------------|----------------|-------------------
+// /botConfigs/{ownerId}          | DENY   | get (by UID), list (ownerId == uid) | DENY           | Full R/W (bypasses)
+//                                |        | create/update/delete: DENY          |                |
+// /paperPositions/{positionId}   | DENY   | get, list (ownerId == uid)          | DENY           | Full R/W (bypasses)
+//                                |        | create/update/delete: DENY          |                |
+// /marketSignals/{signalId}      | DENY   | get, list (ownerId == uid)          | DENY           | Full R/W (bypasses)
+//                                |        | create/update/delete: DENY          |                |
+// /learningCycles/{cycleId}      | DENY   | get, list (ownerId == uid)          | DENY           | Full R/W (bypasses)
+//                                |        | create/update/delete: DENY          |                |
+// /equitySnapshots/{snapshotId}  | DENY   | get, list (ownerId == uid)          | DENY           | Full R/W (bypasses)
+//                                |        | create/update/delete: DENY          |                |
+// /{document=**} (all others)    | DENY   | DENY                                | DENY           | Full R/W (bypasses)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated with Firebase Auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated caller matches the path owner UID.
+    function isOwner(ownerId) {
+      return isAuthenticated() && request.auth.uid == ownerId;
+    }
+
+    // Check if the authenticated caller owns the existing document via ownerId.
+    // Compatible with client queries constrained by where('ownerId', '==', auth.uid).
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Collection Rules (Server-Owned Writes, Owner-Scoped Reads)
+    // ===============================================================
+
+    // Per-user paper trading bot configuration.
+    // `get` checks path UID so onSnapshot(doc(db, 'botConfigs', uid)) succeeds
+    // even before /api/bot/init finishes creating the initial document.
+    match /botConfigs/{ownerId} {
+      allow get: if isOwner(ownerId);
+      allow list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    // Simulated open and closed paper trading positions.
+    match /paperPositions/{positionId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    // Persisted multi-timeframe technical analysis signals.
+    match /marketSignals/{signalId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    // Self-improvement and walk-forward optimization audit logs.
+    match /learningCycles/{cycleId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    // Point-in-time virtual portfolio equity and drawdown snapshots.
+    match /equitySnapshots/{snapshotId} {
+      allow get, list: if isDocOwner();
+      allow create, update, delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Fallback
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
