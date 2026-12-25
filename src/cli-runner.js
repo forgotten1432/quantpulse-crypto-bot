@@ -11,11 +11,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fetchMultiTimeframe } from './exchange.js';
 import {
+  buildSymbolNewsContext,
+  fetchFundingRate,
+  getSharedMarketSentiment,
+} from './newsSentiment.js';
+import {
   DEFAULT_REGIME_MULTIPLIERS,
   DEFAULT_SYMBOLS,
   DEFAULT_WEIGHTS,
   FEE_RATE_PER_SIDE,
   SLIPPAGE_RATE_PER_SIDE,
+  V4_DEFAULTS,
   analyzeSymbol,
   calculatePositionSize,
 } from './strategy.js';
@@ -35,7 +41,8 @@ async function loadState() {
       startedAt: new Date().toISOString(),
       initialCapitalUsd: 10000,
       cashUsd: 10000,
-      strategyVersion: 1,
+      strategyVersion: 4,
+      lastLearnedTradeCount: 0,
       weights: { ...DEFAULT_WEIGHTS },
       regimeMultipliers: JSON.parse(JSON.stringify(DEFAULT_REGIME_MULTIPLIERS)),
       openPositions: [],
@@ -47,47 +54,82 @@ async function loadState() {
 
 async function runTick() {
   const state = await loadState();
-  console.log(`\n[QuantPulse CLI] Scanning ${DEFAULT_SYMBOLS.length} pairs at ${new Date().toISOString()}...`);
+  const sharedSentiment = await getSharedMarketSentiment();
+  console.log(`\n[QuantPulse CLI v4] Scanning ${DEFAULT_SYMBOLS.length} pairs at ${new Date().toISOString()}...`);
+
   for (const symbol of DEFAULT_SYMBOLS) {
     try {
-      const mtf = await fetchMultiTimeframe(symbol, ['15m', '1h', '4h', '1d']);
+      const [mtf, funding] = await Promise.all([
+        fetchMultiTimeframe(symbol, ['15m', '1h', '4h', '1d']),
+        fetchFundingRate(symbol),
+      ]);
+      const newsContext = buildSymbolNewsContext({ symbol, sharedSentiment, funding });
       const sig = analyzeSymbol({
         symbol,
         ticker: mtf.ticker,
         candlesByTf: mtf.candlesByTf,
         weights: state.weights,
         regimeMultipliers: state.regimeMultipliers,
+        newsContext,
       });
       console.log(
-        `  ${symbol.padEnd(9)} $${String(sig.price).padEnd(10)} | ${sig.regime.padEnd(15)} | ${sig.action.padEnd(4)} | Score ${sig.compositeScore} | Conf ${sig.confidenceScore}%`
+        `  ${symbol.padEnd(9)} $${String(sig.price).padEnd(10)} | ${sig.regime.padEnd(15)} | ADX ${String(sig.indicators.adx14).padStart(4)} | ${sig.action.padEnd(4)} | Score ${sig.compositeScore} | Conf ${sig.confidenceScore}%`
       );
 
-      // Manage existing position or open paper position
+      // Manage existing position (check stop/TP FIRST, then update Chandelier for next tick)
       const idx = state.openPositions.findIndex((p) => p.symbol === symbol);
       if (idx >= 0) {
         const pos = state.openPositions[idx];
-        const hitSl = pos.side === 'LONG' ? sig.price <= pos.stopLoss : sig.price >= pos.stopLoss;
-        const hitTp = pos.side === 'LONG' ? sig.price >= pos.takeProfit : sig.price <= pos.takeProfit;
+        const isLong = pos.side === 'LONG';
+        const activeStop = Number(pos.trailingStop || pos.stopLoss);
+        const initRisk = Math.abs(pos.entryPrice - pos.stopLoss);
+        const atrRef = Number(pos.atrAtEntry || initRisk / V4_DEFAULTS.slAtrMult || initRisk);
+
+        const hitSl = isLong ? sig.price <= activeStop : sig.price >= activeStop;
+        const hitTp = isLong ? sig.price >= pos.takeProfit : sig.price <= pos.takeProfit;
         if (hitSl || hitTp) {
-          const fill = pos.side === 'LONG' ? sig.price * (1 - SLIPPAGE_RATE_PER_SIDE) : sig.price * (1 + SLIPPAGE_RATE_PER_SIDE);
-          const gross = pos.side === 'LONG' ? (fill - pos.entryPrice) * pos.quantity : (pos.entryPrice - fill) * pos.quantity;
+          const ref = hitTp ? pos.takeProfit : activeStop;
+          const fill = hitTp
+            ? ref
+            : isLong
+              ? ref * (1 - SLIPPAGE_RATE_PER_SIDE)
+              : ref * (1 + SLIPPAGE_RATE_PER_SIDE);
+          const gross = isLong ? (fill - pos.entryPrice) * pos.quantity : (pos.entryPrice - fill) * pos.quantity;
           const fees = pos.feeUsd + Math.abs(fill * pos.quantity) * FEE_RATE_PER_SIDE;
           const netPnl = Number((gross - fees).toFixed(2));
-          const risk = Math.max(Math.abs(pos.entryPrice - pos.stopLoss) * pos.quantity, 1);
+          const risk = Math.max(initRisk * pos.quantity, 1);
+          const reason = hitTp
+            ? 'TAKE_PROFIT'
+            : (isLong ? activeStop > pos.stopLoss : activeStop < pos.stopLoss)
+              ? 'TRAILING_STOP'
+              : 'STOP_LOSS';
           state.cashUsd = Number((state.cashUsd + pos.notionalUsd + netPnl).toFixed(2));
           state.closedPositions.push({
             ...pos,
             exitPrice: fill,
             pnlUsd: netPnl,
             rMultiple: Number((netPnl / risk).toFixed(2)),
-            exitReason: hitTp ? 'TAKE_PROFIT' : 'STOP_LOSS',
+            exitReason: reason,
             closedAt: new Date().toISOString(),
           });
           state.openPositions.splice(idx, 1);
-          console.log(`    -> CLOSED ${pos.side} ${symbol} (${hitTp ? 'TP' : 'SL'}) PnL: $${netPnl}`);
+          console.log(`    -> CLOSED ${pos.side} ${symbol} (${reason}) PnL: $${netPnl}`);
+        } else {
+          pos.peakPrice = isLong
+            ? Math.max(Number(pos.peakPrice || pos.entryPrice), sig.price)
+            : Math.min(Number(pos.peakPrice || pos.entryPrice), sig.price);
+          const profitDist = isLong ? pos.peakPrice - pos.entryPrice : pos.entryPrice - pos.peakPrice;
+          if (initRisk > 0 && profitDist >= initRisk * V4_DEFAULTS.trailActivateR) {
+            const chand = isLong
+              ? Math.max(pos.entryPrice * 1.003, pos.peakPrice - atrRef * V4_DEFAULTS.trailChandelierAtrMult)
+              : Math.min(pos.entryPrice * 0.997, pos.peakPrice + atrRef * V4_DEFAULTS.trailChandelierAtrMult);
+            pos.trailingStop = isLong ? Math.max(activeStop, chand) : Math.min(activeStop, chand);
+          }
         }
       } else if ((sig.action === 'BUY' || sig.action === 'SELL') && state.openPositions.length < 4) {
         const side = sig.action === 'BUY' ? 'LONG' : 'SHORT';
+        const sameDir = state.openPositions.filter((p) => p.side === side).length;
+        if (sameDir >= 2) continue;
         const entryPrice = side === 'LONG' ? sig.price * (1 + SLIPPAGE_RATE_PER_SIDE) : sig.price * (1 - SLIPPAGE_RATE_PER_SIDE);
         const equity = state.cashUsd + state.openPositions.reduce((s, p) => s + p.notionalUsd, 0);
         const sizing = calculatePositionSize({ equityUsd: equity, cashUsd: state.cashUsd, entryPrice, stopLoss: sig.tradePlan.stopLoss });
@@ -97,10 +139,13 @@ async function runTick() {
             symbol,
             side,
             entryPrice,
+            peakPrice: entryPrice,
             quantity: sizing.quantity,
             notionalUsd: sizing.notionalUsd,
             stopLoss: sig.tradePlan.stopLoss,
+            trailingStop: sig.tradePlan.stopLoss,
             takeProfit: sig.tradePlan.takeProfit,
+            atrAtEntry: sig.tradePlan.atrDistance,
             feeUsd: sizing.notionalUsd * FEE_RATE_PER_SIDE,
             regime: sig.regime,
             signalBreakdown: sig.moduleScores,
@@ -114,7 +159,8 @@ async function runTick() {
     }
   }
 
-  if (state.closedPositions.length >= 4 && state.closedPositions.length % 4 === 0) {
+  const lastLearned = Number(state.lastLearnedTradeCount || 0);
+  if (state.closedPositions.length >= 8 && state.closedPositions.length - lastLearned >= 8) {
     const learn = runExperienceLearning({
       closedTrades: state.closedPositions,
       currentWeights: state.weights,
@@ -124,6 +170,7 @@ async function runTick() {
       state.weights = learn.newWeights;
       state.regimeMultipliers = learn.newRegimeMultipliers;
       state.strategyVersion += 1;
+      state.lastLearnedTradeCount = state.closedPositions.length;
       state.learningLog.push({ at: new Date().toISOString(), summary: learn.summary });
       console.log(`  [SELF-LEARN v${state.strategyVersion}] ${learn.summary}`);
     }

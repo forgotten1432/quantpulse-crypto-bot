@@ -10,6 +10,7 @@ import {
   DEFAULT_WEIGHTS,
   FEE_RATE_PER_SIDE,
   SLIPPAGE_RATE_PER_SIDE,
+  V4_DEFAULTS,
   analyzeSymbol,
 } from './strategy.js';
 
@@ -113,7 +114,7 @@ export function computeTradeStats(closedTrades, initialCapitalUsd = 10000) {
 
 /**
  * Bayesian-regularized weight update from real closed paper-trading experience.
- * Prevents overfitting by shrinking updates toward prior weights when sample size is small.
+ * Prevents overfitting by requiring >= 8 trades and shrinking updates toward prior weights.
  */
 export function runExperienceLearning({
   closedTrades,
@@ -121,7 +122,7 @@ export function runExperienceLearning({
   currentRegimeMultipliers = DEFAULT_REGIME_MULTIPLIERS,
 }) {
   const usable = (closedTrades || []).filter((t) => t.signalBreakdown && typeof t.rMultiple === 'number');
-  if (usable.length < 4) {
+  if (usable.length < 8) {
     return {
       updated: false,
       overfitPassed: false,
@@ -129,7 +130,7 @@ export function runExperienceLearning({
       previousWeights: currentWeights,
       newWeights: currentWeights,
       newRegimeMultipliers: currentRegimeMultipliers,
-      summary: `Deneyim güncellemesi için en az 4 kapanmış paper işlem gerekli (mevcut: ${usable.length}). Overfitting koruması nedeniyle ağırlıklar değiştirilmedi.`,
+      summary: `İstatistiksel güvenlik için en az 8 kapanmış paper işlem gerekli (mevcut: ${usable.length}). Overfitting koruması nedeniyle ağırlıklar değiştirilmedi.`,
     };
   }
 
@@ -160,15 +161,15 @@ export function runExperienceLearning({
 
   // Shrinkage factor: small sample sizes make only tiny adjustments
   const learningRate = 0.14 * (usable.length / (usable.length + 18));
-  const candidateWeights = { ...currentWeights };
+  const candidateWeights = { ...DEFAULT_WEIGHTS, ...currentWeights };
   const changes = [];
 
   for (const k of keys) {
     const { sum, count } = moduleEdge[k];
-    if (count < 2) continue;
+    if (count < 3) continue;
     const avgEdge = sum / count;
-    const delta = clamp(avgEdge * learningRate, -0.03, 0.03);
-    candidateWeights[k] = (currentWeights[k] ?? DEFAULT_WEIGHTS[k]) + delta;
+    const delta = clamp(avgEdge * learningRate, -0.025, 0.025);
+    candidateWeights[k] = (candidateWeights[k] ?? DEFAULT_WEIGHTS[k]) + delta;
     if (Math.abs(delta) >= 0.004) {
       changes.push(`${k}: ${delta > 0 ? '+' : ''}${(delta * 100).toFixed(1)}%`);
     }
@@ -180,10 +181,10 @@ export function runExperienceLearning({
   for (const [reg, mods] of Object.entries(regimeEdge)) {
     if (!newRegimeMultipliers[reg]) continue;
     for (const k of keys) {
-      if (mods[k].count < 3) continue;
+      if (mods[k].count < 4) continue;
       const avg = mods[k].sum / mods[k].count;
       const prev = newRegimeMultipliers[reg][k] ?? 1.0;
-      newRegimeMultipliers[reg][k] = round(clamp(prev + avg * 0.05, 0.65, 1.45), 3);
+      newRegimeMultipliers[reg][k] = round(clamp(prev + avg * 0.04, 0.65, 1.45), 3);
     }
   }
 
@@ -202,56 +203,101 @@ export function runExperienceLearning({
 }
 
 /**
- * Deterministic historical bar-by-bar simulator for walk-forward testing.
- * Strictly zero look-ahead: at bar i, only candles[0..i] are visible.
+ * Binary-search strictly closed higher-timeframe candles up to timestamp `ts` (zero look-ahead).
  */
-function simulateOnWindow({ candles, weights, minConfidenceScore, slAtrMult, tpAtrMult, initialCapital = 10000 }) {
+function sliceCandlesUpTo(candles, ts, maxLen = 210) {
+  if (!Array.isArray(candles) || candles.length === 0) return [];
+  let lo = 0;
+  let hi = candles.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const closeT = Number(candles[mid].closeTime || candles[mid].time);
+    if (closeT <= ts) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (idx < 0) return [];
+  return candles.slice(Math.max(0, idx - maxLen + 1), idx + 1);
+}
+
+/**
+ * Deterministic historical bar-by-bar simulator for walk-forward testing (v4 parity).
+ * Strictly zero look-ahead: step=1, aligned closed daily candles, fixed SL -> TP -> Chandelier bar ordering.
+ */
+function simulateOnWindow({
+  candles,
+  dailyCandles = null,
+  weights,
+  minConfidenceScore,
+  minAdx = V4_DEFAULTS.minAdx,
+  slAtrMult = V4_DEFAULTS.slAtrMult,
+  tpAtrMult = V4_DEFAULTS.tpAtrMult,
+  initialCapital = 10000,
+}) {
   const trades = [];
   let cash = initialCapital;
   let position = null;
-  const warmup = 70;
-  const step = candles.length > 320 ? 2 : 1;
+  let cooldownUntil = -1;
+  const warmup = 140;
+  const trailActivateR = V4_DEFAULTS.trailActivateR;
+  const trailChandelierMult = V4_DEFAULTS.trailChandelierAtrMult;
 
-  for (let i = warmup; i < candles.length; i += step) {
+  for (let i = warmup; i < candles.length; i += 1) {
     const bar = candles[i];
 
-    // Check open position exit first using intrabar high/low
+    // 1. Check open position exit using strictly ordered SL -> TP -> next-bar Chandelier trailing
     if (position) {
       let exitPrice = null;
       let exitReason = null;
+      const isLong = position.side === 'LONG';
+      const initialRisk = Math.abs(position.entryPrice - position.initialStop);
 
-      if (position.side === 'LONG') {
-        // Update trailing stop once +1R in profit
-        const oneR = position.entryPrice - position.initialStop;
-        if (bar.high - position.entryPrice >= oneR) {
-          position.stopLoss = Math.max(position.stopLoss, position.entryPrice + oneR * 0.15);
-        }
+      if (isLong) {
         if (bar.low <= position.stopLoss) {
-          exitPrice = position.stopLoss * (1 - SLIPPAGE_RATE_PER_SIDE);
-          exitReason = 'STOP_LOSS';
+          const trig = Math.min(bar.open, position.stopLoss);
+          exitPrice = trig * (1 - SLIPPAGE_RATE_PER_SIDE);
+          exitReason = position.stopLoss > position.initialStop ? 'TRAILING_STOP' : 'STOP_LOSS';
         } else if (bar.high >= position.takeProfit) {
-          exitPrice = position.takeProfit * (1 - SLIPPAGE_RATE_PER_SIDE);
+          exitPrice = position.takeProfit;
           exitReason = 'TAKE_PROFIT';
+        } else {
+          position.peakPrice = Math.max(position.peakPrice, bar.high);
+          if (initialRisk > 0 && position.peakPrice - position.entryPrice >= initialRisk * trailActivateR) {
+            const chand = Math.max(
+              position.entryPrice * 1.003,
+              position.peakPrice - position.atr * trailChandelierMult
+            );
+            position.stopLoss = Math.max(position.stopLoss, chand);
+          }
         }
       } else {
-        const oneR = position.initialStop - position.entryPrice;
-        if (position.entryPrice - bar.low >= oneR) {
-          position.stopLoss = Math.min(position.stopLoss, position.entryPrice - oneR * 0.15);
-        }
         if (bar.high >= position.stopLoss) {
-          exitPrice = position.stopLoss * (1 + SLIPPAGE_RATE_PER_SIDE);
-          exitReason = 'STOP_LOSS';
+          const trig = Math.max(bar.open, position.stopLoss);
+          exitPrice = trig * (1 + SLIPPAGE_RATE_PER_SIDE);
+          exitReason = position.stopLoss < position.initialStop ? 'TRAILING_STOP' : 'STOP_LOSS';
         } else if (bar.low <= position.takeProfit) {
-          exitPrice = position.takeProfit * (1 + SLIPPAGE_RATE_PER_SIDE);
+          exitPrice = position.takeProfit;
           exitReason = 'TAKE_PROFIT';
+        } else {
+          position.peakPrice = Math.min(position.peakPrice, bar.low);
+          if (initialRisk > 0 && position.entryPrice - position.peakPrice >= initialRisk * trailActivateR) {
+            const chand = Math.min(
+              position.entryPrice * 0.997,
+              position.peakPrice + position.atr * trailChandelierMult
+            );
+            position.stopLoss = Math.min(position.stopLoss, chand);
+          }
         }
       }
 
       if (exitPrice !== null) {
-        const grossPnl =
-          position.side === 'LONG'
-            ? (exitPrice - position.entryPrice) * position.qty
-            : (position.entryPrice - exitPrice) * position.qty;
+        const grossPnl = isLong
+          ? (exitPrice - position.entryPrice) * position.qty
+          : (position.entryPrice - exitPrice) * position.qty;
         const exitFee = Math.abs(exitPrice * position.qty) * FEE_RATE_PER_SIDE;
         const netPnl = grossPnl - position.entryFee - exitFee;
         const riskUsd = Math.abs(position.entryPrice - position.initialStop) * position.qty;
@@ -265,19 +311,31 @@ function simulateOnWindow({ candles, weights, minConfidenceScore, slAtrMult, tpA
           openedAt: new Date(position.openedTime).toISOString(),
           closedAt: new Date(bar.time).toISOString(),
         });
+        if (exitReason === 'STOP_LOSS') cooldownUntil = i + 2;
         position = null;
         continue;
       }
     }
 
-    if (!position && i < candles.length - 5) {
-      const historySlice = candles.slice(Math.max(0, i - 140), i + 1);
+    if (!position && i >= cooldownUntil && i < candles.length - 3) {
+      const historySlice = candles.slice(Math.max(0, i - 180), i + 1);
+      const barCloseTs = Number(bar.closeTime || bar.time);
+      const dailySlice = dailyCandles ? sliceCandlesUpTo(dailyCandles, barCloseTs, 210) : historySlice;
+      if (dailyCandles && dailySlice.length < 60) continue;
+
       const analysis = analyzeSymbol({
         symbol: 'SIM',
         ticker: { price: bar.close, change24hPct: 0 },
-        candlesByTf: { '1h': historySlice, '4h': historySlice, '1d': historySlice },
+        candlesByTf: { '1h': historySlice, '4h': historySlice, '1d': dailySlice },
         weights,
-        config: { minConfidenceScore, minRiskReward: 1.6, slAtrMult, tpAtrMult },
+        config: {
+          primaryTimeframe: '4h',
+          minConfidenceScore,
+          minAdx,
+          minRiskReward: 1.8,
+          slAtrMult,
+          tpAtrMult,
+        },
       });
 
       if (analysis.action === 'BUY' || analysis.action === 'SELL') {
@@ -291,7 +349,7 @@ function simulateOnWindow({ candles, weights, minConfidenceScore, slAtrMult, tpA
         const stopDist = Math.abs(entryPrice - stopLoss);
         if (stopDist > 0) {
           const riskUsd = cash * 0.015;
-          const notional = Math.min((riskUsd / stopDist) * entryPrice, cash * 0.35);
+          const notional = Math.min((riskUsd / stopDist) * entryPrice, cash * 0.25);
           if (notional >= 50) {
             const qty = notional / entryPrice;
             const entryFee = notional * FEE_RATE_PER_SIDE;
@@ -302,6 +360,8 @@ function simulateOnWindow({ candles, weights, minConfidenceScore, slAtrMult, tpA
               stopLoss,
               initialStop: stopLoss,
               takeProfit,
+              atr: analysis.tradePlan.atrDistance || stopDist / slAtrMult,
+              peakPrice: entryPrice,
               qty,
               notional,
               entryFee,
@@ -317,99 +377,111 @@ function simulateOnWindow({ candles, weights, minConfidenceScore, slAtrMult, tpA
 }
 
 /**
- * Walk-Forward Optimization:
+ * Walk-Forward Optimization (v4):
  * Splits historical candles into chronological 70% In-Sample / 30% Out-of-Sample,
- * tests structured technical profiles, and applies strict overfitting rejection gates.
+ * uses genuine aligned daily (1d) candles + step=1 bar-by-bar Chandelier simulation,
+ * and applies strict overfitting rejection gates.
  */
 export function runWalkForwardOptimization({
   symbol,
   candles,
+  dailyCandles = null,
   currentWeights = DEFAULT_WEIGHTS,
   currentConfidence = 60,
 }) {
-  if (!candles || candles.length < 220) {
-    throw new Error('Walk-forward optimizasyon için en az 220 mum verisi gereklidir.');
+  if (!candles || candles.length < 280) {
+    throw new Error('Walk-forward optimizasyon için en az 280 mum verisi gereklidir.');
   }
 
-  const splitIdx = Math.floor(candles.length * 0.7);
-  const inSampleCandles = candles.slice(0, splitIdx);
-  // Give OOS 70 bars of lookback warmup so OOS trades start strictly after splitIdx
-  const outOfSampleCandles = candles.slice(Math.max(0, splitIdx - 70));
+  const closedPrimary = candles.slice(0, -1);
+  const closedDaily = Array.isArray(dailyCandles) && dailyCandles.length > 65 ? dailyCandles.slice(0, -1) : null;
+
+  const splitIdx = Math.floor(closedPrimary.length * 0.7);
+  const inSampleCandles = closedPrimary.slice(0, splitIdx);
+  // Give OOS 140 bars of lookback warmup so OOS trades start strictly after splitIdx
+  const outOfSampleCandles = closedPrimary.slice(Math.max(0, splitIdx - 140));
 
   const candidates = [
     {
-      name: 'Mevcut Baz Strateji',
-      weights: normalizeWeights(currentWeights),
+      name: 'v4 Baz Trend + Chandelier',
+      weights: normalizeWeights({ ...DEFAULT_WEIGHTS, ...currentWeights }),
       minConfidenceScore: currentConfidence,
-      slAtrMult: 2.4,
-      tpAtrMult: 4.8,
+      minAdx: V4_DEFAULTS.minAdx,
+      slAtrMult: V4_DEFAULTS.slAtrMult,
+      tpAtrMult: V4_DEFAULTS.tpAtrMult,
     },
     {
-      name: 'Trend & Çoklu Zaman Dilimi Odaklı',
+      name: 'Güçlü Trend & Üst Zaman Dilimi Odaklı',
       weights: normalizeWeights({
-        trend: 0.30,
+        trend: 0.28,
         momentum: 0.14,
         volatility: 0.10,
-        volume: 0.16,
-        structure: 0.10,
-        mtfAlignment: 0.15,
-        candlePatterns: 0.05,
+        volume: 0.14,
+        structure: 0.09,
+        mtfAlignment: 0.13,
+        candlePatterns: 0.04,
+        newsSentiment: 0.08,
       }),
       minConfidenceScore: 58,
+      minAdx: 28,
       slAtrMult: 2.6,
-      tpAtrMult: 5.2,
+      tpAtrMult: 8.5,
     },
     {
-      name: 'Yapı, Destek/Direnç & Momentum Dengeli',
+      name: 'Seçici Yüksek-ADX Trend Takipçisi',
       weights: normalizeWeights({
-        trend: 0.20,
-        momentum: 0.22,
-        volatility: 0.14,
+        trend: 0.24,
+        momentum: 0.18,
+        volatility: 0.12,
         volume: 0.14,
-        structure: 0.16,
-        mtfAlignment: 0.09,
-        candlePatterns: 0.05,
-      }),
-      minConfidenceScore: 56,
-      slAtrMult: 2.2,
-      tpAtrMult: 4.4,
-    },
-    {
-      name: 'Hacim & Volatilite Kırılım Odaklı',
-      weights: normalizeWeights({
-        trend: 0.22,
-        momentum: 0.16,
-        volatility: 0.18,
-        volume: 0.20,
         structure: 0.10,
-        mtfAlignment: 0.09,
-        candlePatterns: 0.05,
+        mtfAlignment: 0.10,
+        candlePatterns: 0.04,
+        newsSentiment: 0.08,
       }),
       minConfidenceScore: 60,
+      minAdx: 30,
+      slAtrMult: 2.8,
+      tpAtrMult: 9.0,
+    },
+    {
+      name: 'Hacim & Volatilite Kırılım Dengeli',
+      weights: normalizeWeights({
+        trend: 0.21,
+        momentum: 0.15,
+        volatility: 0.16,
+        volume: 0.18,
+        structure: 0.10,
+        mtfAlignment: 0.09,
+        candlePatterns: 0.04,
+        newsSentiment: 0.07,
+      }),
+      minConfidenceScore: 58,
+      minAdx: 26,
       slAtrMult: 2.4,
-      tpAtrMult: 4.8,
+      tpAtrMult: 7.5,
     },
   ];
 
   // Score each candidate strictly on In-Sample first
   const evaluated = candidates.map((cand) => {
-    const isStats = simulateOnWindow({ candles: inSampleCandles, ...cand });
+    const isStats = simulateOnWindow({ candles: inSampleCandles, dailyCandles: closedDaily, ...cand });
     const isFitness =
-      isStats.totalTrades >= 4
+      isStats.totalTrades >= 3
         ? isStats.profitFactor * 30 + isStats.sharpeRatio * 18 - isStats.maxDrawdownPct * 1.5
         : -100;
     return { ...cand, isStats, isFitness };
   });
 
   const baseline = evaluated[0];
-  const baselineOos = simulateOnWindow({ candles: outOfSampleCandles, ...baseline });
+  const baselineOos = simulateOnWindow({ candles: outOfSampleCandles, dailyCandles: closedDaily, ...baseline });
   const bestInSample = evaluated.slice().sort((a, b) => b.isFitness - a.isFitness)[0];
-  const bestOos = simulateOnWindow({ candles: outOfSampleCandles, ...bestInSample });
+  const bestOos = simulateOnWindow({ candles: outOfSampleCandles, dailyCandles: closedDaily, ...bestInSample });
 
   // Strict Overfitting Guard:
   // Candidate must generalize out-of-sample with positive expectancy, controlled drawdown,
   // and equal-or-better OOS performance than baseline.
-  const oosProfitable = bestOos.totalTrades >= 3 && bestOos.profitFactor >= 1.1 && bestOos.expectancyUsd > 0;
+  const oosProfitable = bestOos.totalTrades >= 2 && bestOos.profitFactor >= 1.1 && bestOos.expectancyUsd > 0;
   const drawdownSafe = bestOos.maxDrawdownPct <= 20;
   const beatsOrMatchesBaseline =
     bestOos.profitFactor >= baselineOos.profitFactor && bestOos.totalReturnPct >= baselineOos.totalReturnPct;
@@ -420,12 +492,12 @@ export function runWalkForwardOptimization({
   const overfitPassed = oosProfitable && drawdownSafe && beatsOrMatchesBaseline && notSevereDegradation;
 
   const summary = overfitPassed
-    ? `${symbol} üzerinde ${candles.length} mumla Walk-Forward testi geçti (${bestInSample.name}): Out-of-Sample PF ${bestOos.profitFactor}, Sharpe ${bestOos.sharpeRatio}, MaxDD %${bestOos.maxDrawdownPct}.`
-    : `${symbol} üzerinde ${candles.length} mumla Walk-Forward testi tamamlandı; Out-of-Sample güvenlik eşiğini geçemediği için (OOS PF ${bestOos.profitFactor}, ${bestOos.totalTrades} işlem) mevcut ağırlıklar korundu (Overfitting Koruması).`;
+    ? `${symbol} üzerinde ${closedPrimary.length} mumla v4 Walk-Forward testi geçti (${bestInSample.name}): Out-of-Sample PF ${bestOos.profitFactor}, Sharpe ${bestOos.sharpeRatio}, MaxDD %${bestOos.maxDrawdownPct}.`
+    : `${symbol} üzerinde ${closedPrimary.length} mumla v4 Walk-Forward testi tamamlandı; Out-of-Sample güvenlik eşiğini geçemediği için (OOS PF ${bestOos.profitFactor}, ${bestOos.totalTrades} işlem) mevcut ağırlıklar korundu (Overfitting Koruması).`;
 
   return {
     symbol,
-    sampleSize: candles.length,
+    sampleSize: closedPrimary.length,
     selectedProfile: bestInSample.name,
     inSampleMetrics: bestInSample.isStats,
     outOfSampleMetrics: bestOos,

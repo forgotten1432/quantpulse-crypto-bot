@@ -566,7 +566,7 @@ export default function App() {
           <div>
             <h1 className="brand-title">{botConfig?.botName || 'QuantPulse — Teknik Kripto Paper Botu'}</h1>
             <p className="brand-sub">
-              Çoklu Zaman Dilimi Teknik Analiz (15d · 1s · 4s · 1g) • Overfitting Korumalı Kendi Kendini Geliştirme
+              v4 Motor: 4s Kapalı Mum + 1g Trend Uyumu + ADX≥28 + Chandelier Trailing • Overfitting Korumalı Öğrenme
             </p>
           </div>
         </div>
@@ -576,6 +576,20 @@ export default function App() {
             <Lock size={14} aria-hidden="true" />
             SADECE PAPER MOD (KİLİTLİ)
           </span>
+
+          {user && botConfig && (
+            <span
+              className={`status-pill ${botConfig.status === 'ACTIVE' ? 'status-pill-active' : 'status-pill-paused'}`}
+              role="status"
+              aria-live="polite"
+              title={botConfig.lastScanAt ? `Son otomatik tarama: ${fmtDate(botConfig.lastScanAt)}` : 'Henüz tarama yapılmadı'}
+            >
+              <span className="status-dot" aria-hidden="true" />
+              {botConfig.status === 'ACTIVE'
+                ? `BOT AKTİF (7/24)${botConfig.lastScanAt ? ` · Son: ${new Date(botConfig.lastScanAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}` : ''}`
+                : 'BOT DURAKLATILDI'}
+            </span>
+          )}
 
           {user ? (
             <>
@@ -1185,11 +1199,11 @@ export default function App() {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="wf-tf">Zaman Dilimi (750 Mum)</label>
+                  <label htmlFor="wf-tf">Zaman Dilimi (Çoklu TF + 1g Uyum)</label>
                   <select id="wf-tf" value={wfTimeframe} onChange={(e) => setWfTimeframe(e.target.value)}>
-                    <option value="1h">1 Saatlik (~31 gün)</option>
-                    <option value="4h">4 Saatlik (~125 gün)</option>
-                    <option value="1d">Günlük (~2 Yıl)</option>
+                    <option value="4h">4 Saatlik (1800 mum · ~300 gün · Önerilen)</option>
+                    <option value="1h">1 Saatlik (1400 mum · ~58 gün)</option>
+                    <option value="1d">Günlük (750 mum · ~2 Yıl)</option>
                   </select>
                 </div>
                 <div className="field" style={{ justifyContent: 'flex-end' }}>
@@ -1225,7 +1239,7 @@ export default function App() {
 
             <div className="card">
               <div className="card-header">
-                <h3 className="card-title">Aktif Teknik Modül Ağırlıkları (Strateji v{botConfig?.strategyVersion || 1})</h3>
+                <h3 className="card-title">Aktif Teknik Modül Ağırlıkları (Strateji v{botConfig?.strategyVersion || 4})</h3>
               </div>
               <div className="module-list">
                 {Object.entries(MODULE_LABELS).map(([k, label]) => {
@@ -1259,10 +1273,10 @@ export default function App() {
             </div>
             {learningCycles.length === 0 ? (
               <p className="text-muted" style={{ margin: 0 }}>
-                Henüz bir öğrenme veya Walk-Forward testi çalıştırılmadı. Yukarıdan hemen 750 mumluk gerçek geçmiş veriyle ilk Walk-Forward doğrulamanızı başlatabilirsiniz.
+                Henüz bir öğrenme veya Walk-Forward testi çalıştırılmadı. Yukarıdan hemen 1200 mumluk gerçek geçmiş veriyle ilk v4 Walk-Forward doğrulamanızı başlatabilirsiniz.
               </p>
             ) : (
-              <div tabindex="0" role="region" aria-labelledby="learn-cap" className="table-wrapper">
+              <div tabIndex={0} role="region" aria-labelledby="learn-cap" className="table-wrapper">
                 <table className="data-table">
                   <caption id="learn-cap">Öğrenme döngüleri ve Walk-Forward doğrulama kayıtları</caption>
                   <thead>
@@ -1486,7 +1500,7 @@ export default function App() {
                     checked={formState.autoLearnEnabled}
                     onChange={(e) => setFormState({ ...formState, autoLearnEnabled: e.target.checked })}
                   />
-                  <span>Her 4 kapanan işlemden sonra otomatik Bayesian ağırlık öğrenmesini çalıştır</span>
+                  <span>Her 8 kapanan işlemden sonra otomatik Bayesian ağırlık öğrenmesini çalıştır</span>
                 </label>
 
                 <button type="submit" className="btn btn-primary" disabled={busyAction !== ''}>

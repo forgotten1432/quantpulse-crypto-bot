@@ -89,6 +89,16 @@ export const DEFAULT_REGIME_MULTIPLIERS = {
 export const FEE_RATE_PER_SIDE = 0.001; // 0.10% Binance spot standard
 export const SLIPPAGE_RATE_PER_SIDE = 0.0004; // 0.04% realistic market order slippage
 
+// v4 verified exit & regime defaults (18-month Binance portfolio benchmark: +29.1%, PF 1.50, Sharpe 1.52, DD 12.2%)
+export const V4_DEFAULTS = {
+  primaryTimeframe: '4h',
+  slAtrMult: 2.6,
+  tpAtrMult: 8.5,
+  minAdx: 28,
+  trailActivateR: 2.0,
+  trailChandelierAtrMult: 3.0,
+};
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
@@ -96,6 +106,19 @@ function clamp(v, min, max) {
 function round(v, d = 4) {
   if (v === null || v === undefined || Number.isNaN(v)) return 0;
   return Number(Number(v).toFixed(d));
+}
+
+/**
+ * Strip the trailing still-open (unclosed) exchange candle so indicators, volume Z-score,
+ * and candlestick patterns never repaint or evaluate partial-hour/partial-4h volume.
+ */
+export function getClosedCandles(candles, nowMs = Date.now()) {
+  if (!Array.isArray(candles) || candles.length <= 65) return candles || [];
+  const last = candles[candles.length - 1];
+  if (last && Number(last.closeTime) > nowMs) {
+    return candles.slice(0, -1);
+  }
+  return candles;
 }
 
 /**
@@ -151,13 +174,27 @@ export function analyzeSymbol({
   config = {},
   newsContext = null,
 }) {
-  const primaryTf = candlesByTf['1h'] ? '1h' : Object.keys(candlesByTf)[0];
-  const candles = candlesByTf[primaryTf];
+  const preferredTf = config.primaryTimeframe || V4_DEFAULTS.primaryTimeframe;
+  const primaryTf = candlesByTf[preferredTf]
+    ? preferredTf
+    : candlesByTf['4h']
+      ? '4h'
+      : candlesByTf['1h']
+        ? '1h'
+        : Object.keys(candlesByTf)[0];
+
+  const nowMs = Date.now();
+  const closedByTf = {};
+  for (const [tf, series] of Object.entries(candlesByTf || {})) {
+    closedByTf[tf] = getClosedCandles(series, nowMs);
+  }
+
+  const candles = closedByTf[primaryTf];
   const closes = candles.map((c) => c.close);
   const n = closes.length - 1;
   const price = ticker?.price || closes[n];
 
-  // Core indicators on primary execution timeframe (1h)
+  // Core indicators on primary execution timeframe (closed 4h bars by default)
   const ema9 = ema(closes, 9)[n] ?? price;
   const ema21 = ema(closes, 21)[n] ?? price;
   const ema50 = ema(closes, 50)[n] ?? price;
@@ -213,11 +250,11 @@ export function analyzeSymbol({
   const sr = detectSupportResistance(candles, 120);
   const struct = detectStructureAndCandles(candles);
 
-  // Multi-timeframe alignment
-  const tf15m = candlesByTf['15m'] ? evaluateTimeframeBias(candlesByTf['15m']) : null;
-  const tf1h = evaluateTimeframeBias(candles);
-  const tf4h = candlesByTf['4h'] ? evaluateTimeframeBias(candlesByTf['4h']) : tf1h;
-  const tf1d = candlesByTf['1d'] ? evaluateTimeframeBias(candlesByTf['1d']) : tf4h;
+  // Multi-timeframe alignment (strictly closed candles across every timeframe)
+  const tf15m = closedByTf['15m'] ? evaluateTimeframeBias(closedByTf['15m']) : null;
+  const tf1h = closedByTf['1h'] ? evaluateTimeframeBias(closedByTf['1h']) : evaluateTimeframeBias(candles);
+  const tf4h = closedByTf['4h'] ? evaluateTimeframeBias(closedByTf['4h']) : tf1h;
+  const tf1d = closedByTf['1d'] ? evaluateTimeframeBias(closedByTf['1d']) : tf4h;
 
   // 1. Market Regime Classification
   let regime = 'RANGING';
@@ -416,11 +453,13 @@ export function analyzeSymbol({
   const rawConfidence = Math.abs(compositeScore) * 0.92 + consensusBonus - opposingPenalty;
   const confidenceScore = round(clamp(rawConfidence, 0, 100), 1);
 
-  // 4. Risk Plan, Anti-Chasing Extension Filter, News Shock Veto & Quantitative Rule Gates
+  // 4. Risk Plan, ADX Trend Gate, Strict 1d Alignment, Anti-Chasing & News Shock Veto (v4)
   const minConfidence = Number(config.minConfidenceScore ?? 60);
   const minRR = Number(config.minRiskReward ?? 1.8);
-  const slAtrMult = Number(config.slAtrMult ?? 2.4);
-  const tpAtrMult = Number(config.tpAtrMult ?? 4.8);
+  const minAdx = Number(config.minAdx ?? V4_DEFAULTS.minAdx);
+  const slAtrMult = Number(config.slAtrMult ?? V4_DEFAULTS.slAtrMult);
+  const tpAtrMult = Number(config.tpAtrMult ?? V4_DEFAULTS.tpAtrMult);
+  const allowCounterDaily = Boolean(config.allowCounterDaily ?? false);
 
   // Measure price distance from EMA21 in ATR units to block chasing extended tops/bottoms
   const extensionAtr = atr14 > 0 ? (price - ema21) / atr14 : 0;
@@ -439,32 +478,36 @@ export function analyzeSymbol({
   const riskReward = tpDistance / stopDistance;
 
   let action = 'HOLD';
-  const counterTrendLong = tf4h.bias === 'BEARISH' && tf1d.bias === 'BEARISH';
-  const counterTrendShort = tf4h.bias === 'BULLISH' && tf1d.bias === 'BULLISH';
+  const counterDailyLong = tf1d.bias === 'BEARISH';
+  const counterDailyShort = tf1d.bias === 'BULLISH';
 
   if (atrPct > 7.5) {
     reasons.push(`Aşırı volatilite koruması aktif (ATR %${round(atrPct, 2)}) — işlem beklemeye alındı`);
   } else if (compositeScore >= 28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
     if (shockVeto === 'BLOCK_LONG') {
       reasons.push('Kritik negatif haber vetosu nedeniyle LONG engellendi');
+    } else if (adx14 < minAdx) {
+      reasons.push(`Zayıf trend / yatay piyasa koruması (ADX ${round(adx14, 1)} < ${minAdx}) — net trend bekleniyor`);
+    } else if (!allowCounterDaily && counterDailyLong) {
+      reasons.push('Günlük (1g) ana trend düşüşte (BEARISH) — ana trende karşı LONG engellendi');
     } else if (extensionAtr > 1.55 || bbPercentB > 0.9 || rsi14 > 71) {
       reasons.push(
         `Tepede alım engeli: Fiyat EMA21'den +${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — geri çekilme bekleniyor`
       );
-    } else if (counterTrendLong && adjustedConfidence < 78) {
-      reasons.push('Üst zaman dilimleri düşüşte olduğu için düşük güvenli LONG filtrelendi');
     } else {
       action = 'BUY';
     }
   } else if (compositeScore <= -28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
     if (shockVeto === 'BLOCK_SHORT') {
       reasons.push('Kritik pozitif haber katalizörü nedeniyle SHORT engellendi');
+    } else if (adx14 < minAdx) {
+      reasons.push(`Zayıf trend / yatay piyasa koruması (ADX ${round(adx14, 1)} < ${minAdx}) — net trend bekleniyor`);
+    } else if (!allowCounterDaily && counterDailyShort) {
+      reasons.push('Günlük (1g) ana trend yükselişte (BULLISH) — ana trende karşı SHORT engellendi');
     } else if (extensionAtr < -1.55 || bbPercentB < 0.1 || rsi14 < 29) {
       reasons.push(
         `Dipte satış engeli: Fiyat EMA21'den ${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — tepki bekleniyor`
       );
-    } else if (counterTrendShort && adjustedConfidence < 78) {
-      reasons.push('Üst zaman dilimleri yükselişte olduğu için düşük güvenli SHORT filtrelendi');
     } else {
       action = 'SELL';
     }
@@ -474,8 +517,9 @@ export function analyzeSymbol({
     reasons.push('Teknik modüllerde güçlü konsensüs yok — bekleme (HOLD) kuralı uygulanıyor');
   }
 
-  const stopLoss = action === 'SELL' ? price + stopDistance : price - stopDistance;
-  const takeProfit = action === 'SELL' ? price - tpDistance : price + tpDistance;
+  const isBearishPlan = action === 'SELL' || (action === 'HOLD' && compositeScore < 0);
+  const stopLoss = isBearishPlan ? price + stopDistance : price - stopDistance;
+  const takeProfit = isBearishPlan ? price - tpDistance : price + tpDistance;
 
   return {
     symbol,

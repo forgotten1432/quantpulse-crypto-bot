@@ -17,10 +17,11 @@ import {
   DEFAULT_WEIGHTS,
   FEE_RATE_PER_SIDE,
   SLIPPAGE_RATE_PER_SIDE,
+  V4_DEFAULTS,
   analyzeSymbol,
   calculatePositionSize,
 } from './strategy.js';
-import { computeTradeStats, runExperienceLearning } from './learning.js';
+import { computeTradeStats, normalizeWeights, runExperienceLearning } from './learning.js';
 
 function round(v, d = 2) {
   if (v === null || v === undefined || Number.isNaN(v)) return 0;
@@ -34,19 +35,26 @@ export function createDefaultBotConfig(ownerId) {
     botName: 'QuantPulse 365G Paper Bot',
     status: 'ACTIVE',
     tradingMode: 'PAPER',
+    engineVersion: 'v4',
+    primaryTimeframe: V4_DEFAULTS.primaryTimeframe,
     exchange: 'binance',
     symbols: [...DEFAULT_SYMBOLS],
     timeframes: ['15m', '1h', '4h', '1d'],
     initialCapitalUsd: 10000,
     cashUsd: 10000,
+    highWaterMarkUsd: 10000,
     riskPerTradePct: 1.5,
     maxOpenPositions: 4,
     maxDrawdownLimitPct: 15,
     minRiskReward: 1.8,
     minConfidenceScore: 60,
+    minAdx: V4_DEFAULTS.minAdx,
+    slAtrMult: V4_DEFAULTS.slAtrMult,
+    tpAtrMult: V4_DEFAULTS.tpAtrMult,
     targetEvaluationDays: 365,
     autoLearnEnabled: true,
-    strategyVersion: 1,
+    lastLearnedTradeCount: 0,
+    strategyVersion: 4,
     weights: { ...DEFAULT_WEIGHTS },
     regimeMultipliers: JSON.parse(JSON.stringify(DEFAULT_REGIME_MULTIPLIERS)),
     startedAt: now,
@@ -65,6 +73,16 @@ export async function executePaperScanCycle(db, ownerId) {
   if (!configSnap.exists) {
     await configRef.set(config);
   }
+
+  // Ensure legacy configs seamlessly inherit any new module weights (e.g. newsSentiment)
+  const effectiveWeights = normalizeWeights({ ...DEFAULT_WEIGHTS, ...(config.weights || {}) });
+  const effectiveConfig = {
+    ...config,
+    primaryTimeframe: config.primaryTimeframe || V4_DEFAULTS.primaryTimeframe,
+    minAdx: Number(config.minAdx ?? V4_DEFAULTS.minAdx),
+    slAtrMult: Number(config.slAtrMult ?? V4_DEFAULTS.slAtrMult),
+    tpAtrMult: Number(config.tpAtrMult ?? V4_DEFAULTS.tpAtrMult),
+  };
 
   const symbols = Array.isArray(config.symbols) && config.symbols.length > 0
     ? config.symbols.map(normalizeSymbol).slice(0, 12)
@@ -96,9 +114,9 @@ export async function executePaperScanCycle(db, ownerId) {
         symbol: sym,
         ticker: mtf.ticker,
         candlesByTf: mtf.candlesByTf,
-        weights: config.weights || DEFAULT_WEIGHTS,
+        weights: effectiveWeights,
         regimeMultipliers: config.regimeMultipliers || DEFAULT_REGIME_MULTIPLIERS,
-        config,
+        config: effectiveConfig,
         newsContext,
       });
       return { analysis, candles15m: mtf.candlesByTf['15m'] || [] };
@@ -126,35 +144,34 @@ export async function executePaperScanCycle(db, ownerId) {
   const openedThisCycle = [];
   const updatedOpenPositions = [];
 
-  // 1. Update open positions with realistic intrabar resting-order SL/TP/Trailing fill simulation
+  const trailActivateR = V4_DEFAULTS.trailActivateR;
+  const trailChandelierMult = V4_DEFAULTS.trailChandelierAtrMult;
+
+  // 1. Update open positions with strictly ordered intrabar SL -> TP -> next-bar Wide Chandelier trail
   for (const pos of openPositions) {
     const analysis = analysisBySymbol.get(pos.symbol);
     const livePrice = analysis?.price || pos.currentPrice || pos.entryPrice;
     const isLong = pos.side === 'LONG';
     const initialRisk = Math.abs(pos.entryPrice - pos.stopLoss);
+    const atrRef = Number(pos.atrAtEntry || initialRisk / V4_DEFAULTS.slAtrMult || initialRisk);
 
     let trailingStop = Number(pos.trailingStop || pos.stopLoss);
+    let peakPrice = Number(pos.peakPrice || pos.entryPrice);
     let exitReason = null;
     let triggerPrice = null;
 
-    // Replay 15m candles since last check (or open) so resting SL/TP orders fill at their real trigger price
+    // Replay closed 15m candles since last check so resting SL/TP orders fill realistically
+    // CRITICAL ORDERING: Check resting stop against PREVIOUS bar's trailingStop FIRST,
+    // then check TP, and ONLY AFTER update peakPrice & Chandelier trailingStop for NEXT bar.
     const sinceMs = new Date(pos.lastCheckedAt || pos.openedAt).getTime();
     const barsSince = (candles15mBySymbol.get(pos.symbol) || []).filter(
-      (c) => Number(c.closeTime || c.time) > sinceMs
+      (c) => Number(c.closeTime || c.time) > sinceMs && Number(c.closeTime || 0) <= nowMs
     );
 
     for (const bar of barsSince) {
       if (isLong) {
-        if (initialRisk > 0 && bar.high - pos.entryPrice >= initialRisk * 1.2) {
-          const lockStop = Math.max(
-            pos.entryPrice + initialRisk * 0.25,
-            bar.high - (pos.atrAtEntry || initialRisk) * 1.6
-          );
-          trailingStop = Math.max(trailingStop, lockStop);
-        }
         if (bar.low <= trailingStop) {
           exitReason = trailingStop > pos.stopLoss ? 'TRAILING_STOP' : 'STOP_LOSS';
-          // Realistic resting stop fill (never worse than intrabar low, never delayed 4h below stop)
           triggerPrice = Math.min(bar.open, trailingStop);
           break;
         }
@@ -163,14 +180,15 @@ export async function executePaperScanCycle(db, ownerId) {
           triggerPrice = pos.takeProfit;
           break;
         }
-      } else {
-        if (initialRisk > 0 && pos.entryPrice - bar.low >= initialRisk * 1.2) {
-          const lockStop = Math.min(
-            pos.entryPrice - initialRisk * 0.25,
-            bar.low + (pos.atrAtEntry || initialRisk) * 1.6
+        peakPrice = Math.max(peakPrice, bar.high);
+        if (initialRisk > 0 && peakPrice - pos.entryPrice >= initialRisk * trailActivateR) {
+          const chandelierStop = Math.max(
+            pos.entryPrice * 1.003,
+            peakPrice - atrRef * trailChandelierMult
           );
-          trailingStop = Math.min(trailingStop, lockStop);
+          trailingStop = Math.max(trailingStop, chandelierStop);
         }
+      } else {
         if (bar.high >= trailingStop) {
           exitReason = trailingStop < pos.stopLoss ? 'TRAILING_STOP' : 'STOP_LOSS';
           triggerPrice = Math.max(bar.open, trailingStop);
@@ -181,46 +199,58 @@ export async function executePaperScanCycle(db, ownerId) {
           triggerPrice = pos.takeProfit;
           break;
         }
+        peakPrice = Math.min(peakPrice, bar.low);
+        if (initialRisk > 0 && pos.entryPrice - peakPrice >= initialRisk * trailActivateR) {
+          const chandelierStop = Math.min(
+            pos.entryPrice * 0.997,
+            peakPrice + atrRef * trailChandelierMult
+          );
+          trailingStop = Math.min(trailingStop, chandelierStop);
+        }
       }
     }
 
-    // Fallback check against current spot price & strong technical reversal
+    // Check current live spot price against resting stop/TP, then update Chandelier for next cycle
     if (!exitReason) {
       if (isLong) {
-        if (initialRisk > 0 && livePrice - pos.entryPrice >= initialRisk * 1.2) {
-          const lockStop = Math.max(
-            pos.entryPrice + initialRisk * 0.25,
-            livePrice - (pos.atrAtEntry || initialRisk) * 1.6
-          );
-          trailingStop = Math.max(trailingStop, lockStop);
-        }
         if (livePrice <= trailingStop) {
           exitReason = trailingStop > pos.stopLoss ? 'TRAILING_STOP' : 'STOP_LOSS';
-          triggerPrice = trailingStop;
+          triggerPrice = Math.min(livePrice, trailingStop);
         } else if (livePrice >= pos.takeProfit) {
           exitReason = 'TAKE_PROFIT';
           triggerPrice = pos.takeProfit;
-        } else if (analysis && analysis.action === 'SELL' && analysis.confidenceScore >= 75) {
+        } else if (analysis && analysis.action === 'SELL' && analysis.confidenceScore >= 78) {
           exitReason = 'TECHNICAL_REVERSAL';
           triggerPrice = livePrice;
+        } else {
+          peakPrice = Math.max(peakPrice, livePrice);
+          if (initialRisk > 0 && peakPrice - pos.entryPrice >= initialRisk * trailActivateR) {
+            const chandelierStop = Math.max(
+              pos.entryPrice * 1.003,
+              peakPrice - atrRef * trailChandelierMult
+            );
+            trailingStop = Math.max(trailingStop, chandelierStop);
+          }
         }
       } else {
-        if (initialRisk > 0 && pos.entryPrice - livePrice >= initialRisk * 1.2) {
-          const lockStop = Math.min(
-            pos.entryPrice - initialRisk * 0.25,
-            livePrice + (pos.atrAtEntry || initialRisk) * 1.6
-          );
-          trailingStop = Math.min(trailingStop, lockStop);
-        }
         if (livePrice >= trailingStop) {
           exitReason = trailingStop < pos.stopLoss ? 'TRAILING_STOP' : 'STOP_LOSS';
-          triggerPrice = trailingStop;
+          triggerPrice = Math.max(livePrice, trailingStop);
         } else if (livePrice <= pos.takeProfit) {
           exitReason = 'TAKE_PROFIT';
           triggerPrice = pos.takeProfit;
-        } else if (analysis && analysis.action === 'BUY' && analysis.confidenceScore >= 75) {
+        } else if (analysis && analysis.action === 'BUY' && analysis.confidenceScore >= 78) {
           exitReason = 'TECHNICAL_REVERSAL';
           triggerPrice = livePrice;
+        } else {
+          peakPrice = Math.min(peakPrice, livePrice);
+          if (initialRisk > 0 && pos.entryPrice - peakPrice >= initialRisk * trailActivateR) {
+            const chandelierStop = Math.min(
+              pos.entryPrice * 0.997,
+              peakPrice + atrRef * trailChandelierMult
+            );
+            trailingStop = Math.min(trailingStop, chandelierStop);
+          }
         }
       }
     }
@@ -252,6 +282,7 @@ export async function executePaperScanCycle(db, ownerId) {
         currentPrice: livePrice,
         exitPrice: round(fillPrice, fillPrice > 100 ? 2 : 5),
         trailingStop: round(trailingStop, trailingStop > 100 ? 2 : 5),
+        peakPrice: round(peakPrice, peakPrice > 100 ? 2 : 5),
         feeUsd: totalFee,
         slippageUsd: totalSlip,
         pnlUsd: netPnl,
@@ -277,6 +308,7 @@ export async function executePaperScanCycle(db, ownerId) {
       const openPatch = {
         currentPrice: livePrice,
         trailingStop: round(trailingStop, trailingStop > 100 ? 2 : 5),
+        peakPrice: round(peakPrice, peakPrice > 100 ? 2 : 5),
         pnlUsd: unrealizedNet,
         pnlPct,
         rMultiple,
@@ -287,20 +319,24 @@ export async function executePaperScanCycle(db, ownerId) {
     }
   }
 
-  // Compute live equity and check Drawdown Circuit Breaker
+  // Compute live equity and check true High-Water-Mark Drawdown Circuit Breaker
   const unrealizedTotal = updatedOpenPositions.reduce((s, p) => s + Number(p.pnlUsd || 0), 0);
   let openNotional = updatedOpenPositions.reduce((s, p) => s + Number(p.notionalUsd || 0), 0);
   const realizedTotal = closedPositions.reduce((s, p) => s + Number(p.pnlUsd || 0), 0);
   let equityUsd = round(cashUsd + openNotional + unrealizedTotal, 2);
 
   const stats = computeTradeStats(closedPositions, config.initialCapitalUsd || 10000);
-  const peakEquity = Math.max(config.initialCapitalUsd || 10000, equityUsd);
-  const currentDrawdownPct = peakEquity > 0 ? round(((peakEquity - equityUsd) / peakEquity) * 100, 2) : 0;
+  const highWaterMarkUsd = round(
+    Math.max(Number(config.highWaterMarkUsd || config.initialCapitalUsd || 10000), equityUsd),
+    2
+  );
+  const currentDrawdownPct =
+    highWaterMarkUsd > 0 ? round(((highWaterMarkUsd - equityUsd) / highWaterMarkUsd) * 100, 2) : 0;
   const maxDd = Math.max(currentDrawdownPct, stats.maxDrawdownPct);
   const circuitBreakerActive = maxDd >= Number(config.maxDrawdownLimitPct || 15);
 
-  // 2. Open new paper positions with correlation, capital deployment, staggered entry & cooldown guards
-  const COOLDOWN_MS = 2 * 60 * 60_000; // 2-hour cooldown after a stop-loss on the same coin
+  // 2. Open new paper positions with correlation, capital deployment, staggered entry & 8h post-SL cooldown
+  const COOLDOWN_MS = 8 * 60 * 60_000; // 8-hour (2 x 4h bars) cooldown after a stop-loss on the same coin
   const MAX_SAME_DIRECTION = 2; // Cap correlated crypto bets in one direction
   const MAX_DEPLOYED_PCT = 60; // Keep at least 40% virtual cash reserve
   const MAX_NEW_PER_CYCLE = 2; // Stagger entries across scans
@@ -357,13 +393,15 @@ export async function executePaperScanCycle(db, ownerId) {
       cashUsd = round(cashUsd - sizing.notionalUsd, 2);
       openNotional = round(openNotional + sizing.notionalUsd, 2);
 
+      const roundedEntry = round(entryPrice, entryPrice > 100 ? 2 : 5);
       const posDoc = {
         ownerId,
         symbol: sig.symbol,
         side,
         status: 'OPEN',
-        entryPrice: round(entryPrice, entryPrice > 100 ? 2 : 5),
+        entryPrice: roundedEntry,
         currentPrice: sig.price,
+        peakPrice: roundedEntry,
         quantity: sizing.quantity,
         notionalUsd: sizing.notionalUsd,
         stopLoss: sig.tradePlan.stopLoss,
@@ -380,7 +418,7 @@ export async function executePaperScanCycle(db, ownerId) {
         signalBreakdown: sig.moduleScores,
         entryReasons: sig.reasons,
         exitReason: '',
-        strategyVersion: Number(config.strategyVersion || 1),
+        strategyVersion: Number(config.strategyVersion || 4),
         openedAt: nowIso,
         lastCheckedAt: nowIso,
       };
@@ -414,31 +452,34 @@ export async function executePaperScanCycle(db, ownerId) {
       newsContext: sig.newsContext || null,
       tradePlan: sig.tradePlan,
       reasons: sig.reasons,
-      strategyVersion: Number(config.strategyVersion || 1),
+      strategyVersion: Number(config.strategyVersion || 4),
       createdAt: nowIso,
     });
   }
   await batch.commit();
 
-  // 4. Auto-trigger Bayesian experience learning if closed positions crossed a new milestone
+  // 4. Auto-trigger Bayesian experience learning every 8 newly closed trades (never skips when 2 close together)
+  const LEARN_STEP = 8;
+  let lastLearnedTradeCount = Number(config.lastLearnedTradeCount ?? 0);
   let learningTriggered = null;
   if (
     config.autoLearnEnabled &&
     closedThisCycle.length > 0 &&
-    closedPositions.length >= 4 &&
-    closedPositions.length % 4 === 0
+    closedPositions.length >= LEARN_STEP &&
+    closedPositions.length - lastLearnedTradeCount >= LEARN_STEP
   ) {
     const learnRes = runExperienceLearning({
       closedTrades: closedPositions,
-      currentWeights: config.weights || DEFAULT_WEIGHTS,
+      currentWeights: effectiveWeights,
       currentRegimeMultipliers: config.regimeMultipliers || DEFAULT_REGIME_MULTIPLIERS,
     });
     if (learnRes.updated) {
-      const prevVersion = Number(config.strategyVersion || 1);
+      const prevVersion = Number(config.strategyVersion || 4);
       const nextVersion = prevVersion + 1;
       config.weights = learnRes.newWeights;
       config.regimeMultipliers = learnRes.newRegimeMultipliers;
       config.strategyVersion = nextVersion;
+      lastLearnedTradeCount = closedPositions.length;
 
       const cyclesSnap = await db.collection('learningCycles').where('ownerId', '==', ownerId).get();
       await db.collection('learningCycles').add({
@@ -466,6 +507,8 @@ export async function executePaperScanCycle(db, ownerId) {
   const finalOpenNotional = updatedOpenPositions.reduce((s, p) => s + Number(p.notionalUsd || 0), 0);
   const finalUnrealized = updatedOpenPositions.reduce((s, p) => s + Number(p.pnlUsd || 0), 0);
   equityUsd = round(cashUsd + finalOpenNotional + finalUnrealized, 2);
+  const updatedHwm = round(Math.max(highWaterMarkUsd, equityUsd), 2);
+  const finalDrawdownPct = updatedHwm > 0 ? round(((updatedHwm - equityUsd) / updatedHwm) * 100, 2) : 0;
 
   const finalStats = computeTradeStats(closedPositions, config.initialCapitalUsd || 10000);
   const snapshotDoc = {
@@ -474,7 +517,7 @@ export async function executePaperScanCycle(db, ownerId) {
     cashUsd: round(cashUsd, 2),
     unrealizedPnlUsd: round(finalUnrealized, 2),
     realizedPnlUsd: round(realizedTotal, 2),
-    drawdownPct: round(Math.max(0, currentDrawdownPct), 2),
+    drawdownPct: round(Math.max(0, finalDrawdownPct), 2),
     openPositionsCount: updatedOpenPositions.length,
     totalClosedTrades: closedPositions.length,
     winRatePct: finalStats.winRatePct,
@@ -484,9 +527,16 @@ export async function executePaperScanCycle(db, ownerId) {
 
   await configRef.update({
     cashUsd: round(cashUsd, 2),
-    weights: config.weights || DEFAULT_WEIGHTS,
+    highWaterMarkUsd: updatedHwm,
+    lastLearnedTradeCount,
+    engineVersion: 'v4',
+    primaryTimeframe: effectiveConfig.primaryTimeframe,
+    minAdx: effectiveConfig.minAdx,
+    slAtrMult: effectiveConfig.slAtrMult,
+    tpAtrMult: effectiveConfig.tpAtrMult,
+    weights: config.weights ? normalizeWeights({ ...DEFAULT_WEIGHTS, ...config.weights }) : effectiveWeights,
     regimeMultipliers: config.regimeMultipliers || DEFAULT_REGIME_MULTIPLIERS,
-    strategyVersion: Number(config.strategyVersion || 1),
+    strategyVersion: Number(config.strategyVersion || 4),
     lastScanAt: nowIso,
     updatedAt: nowIso,
   });

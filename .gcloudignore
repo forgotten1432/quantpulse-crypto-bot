@@ -15,3 +15,8 @@ coverage/
 .bashrc
 .bash_logout
 .profile
+.config/
+.local/
+.gitconfig
+forgotten1432/
+upload/

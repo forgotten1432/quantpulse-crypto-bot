@@ -12,7 +12,7 @@ import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 
-import { fetchCandles, fetchMultiTimeframe, normalizeSymbol } from './src/exchange.js';
+import { fetchCandles, fetchMultiTimeframe, fetchPaginatedCandles, normalizeSymbol } from './src/exchange.js';
 import {
   buildSymbolNewsContext,
   fetchFundingRate,
@@ -24,6 +24,7 @@ import {
   DEFAULT_WEIGHTS,
   FEE_RATE_PER_SIDE,
   SLIPPAGE_RATE_PER_SIDE,
+  V4_DEFAULTS,
   analyzeSymbol,
 } from './src/strategy.js';
 import {
@@ -79,7 +80,7 @@ async function requireAuth(req, res, next) {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'quantpulse-crypto-bot', timestamp: new Date().toISOString() });
+  res.json({ ok: true, service: 'quantpulse-crypto-bot', engineVersion: 'v4', timestamp: new Date().toISOString() });
 });
 
 /**
@@ -92,7 +93,7 @@ app.get('/api/market/preview', async (req, res) => {
           .split(',')
           .map(normalizeSymbol)
           .filter((s) => /^[A-Z0-9]{2,12}USDT$/.test(s))
-          .slice(0, 8)
+          .slice(0, 12)
       : DEFAULT_SYMBOLS;
 
     const sharedSentiment = await getSharedMarketSentiment();
@@ -129,6 +130,8 @@ app.get('/api/market/preview', async (req, res) => {
       errors,
       fearGreed: sharedSentiment.fearGreed,
       weights: DEFAULT_WEIGHTS,
+      engineVersion: 'v4',
+      primaryTimeframe: V4_DEFAULTS.primaryTimeframe,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
@@ -179,7 +182,7 @@ app.put('/api/bot/config', requireAuth, async (req, res) => {
     const body = req.body || {};
 
     const cleanSymbols = Array.isArray(body.symbols)
-      ? [...new Set(body.symbols.map(normalizeSymbol).filter((s) => /^[A-Z0-9]{2,12}USDT$/.test(s)))].slice(0, 10)
+      ? [...new Set(body.symbols.map(normalizeSymbol).filter((s) => /^[A-Z0-9]{2,12}USDT$/.test(s)))].slice(0, 12)
       : existing.symbols;
 
     if (cleanSymbols.length === 0) {
@@ -196,6 +199,7 @@ app.put('/api/bot/config', requireAuth, async (req, res) => {
       maxDrawdownLimitPct: Math.min(40, Math.max(5, Number(body.maxDrawdownLimitPct ?? existing.maxDrawdownLimitPct))),
       minRiskReward: Math.min(5, Math.max(1.2, Number(body.minRiskReward ?? existing.minRiskReward))),
       minConfidenceScore: Math.min(92, Math.max(45, Number(body.minConfidenceScore ?? existing.minConfidenceScore))),
+      minAdx: Math.min(40, Math.max(15, Number(body.minAdx ?? existing.minAdx ?? V4_DEFAULTS.minAdx))),
       targetEvaluationDays: Math.min(1095, Math.max(30, Math.round(Number(body.targetEvaluationDays ?? existing.targetEvaluationDays)))),
       autoLearnEnabled: Boolean(body.autoLearnEnabled ?? existing.autoLearnEnabled),
       updatedAt: new Date().toISOString(),
@@ -334,6 +338,7 @@ app.post('/api/bot/learn', requireAuth, async (req, res) => {
           weights: learnRes.newWeights,
           regimeMultipliers: learnRes.newRegimeMultipliers,
           strategyVersion: nextVersion,
+          lastLearnedTradeCount: closedTrades.length,
           updatedAt: nowIso,
         },
         { merge: true }
@@ -347,7 +352,8 @@ app.post('/api/bot/learn', requireAuth, async (req, res) => {
 });
 
 /**
- * Run overfitting-guarded historical Walk-Forward Optimization on real Binance candles.
+ * Run overfitting-guarded historical Walk-Forward Optimization on real Binance candles
+ * with genuine aligned daily (1d) higher-timeframe candles and v4 Chandelier exits.
  */
 app.post('/api/bot/walk-forward', requireAuth, async (req, res) => {
   try {
@@ -359,16 +365,22 @@ app.post('/api/bot/walk-forward', requireAuth, async (req, res) => {
     const configSnap = await configRef.get();
     const config = configSnap.exists ? configSnap.data() : createDefaultBotConfig(req.uid);
 
-    const candles = await fetchCandles(symbol, timeframe, 750);
+    const primaryBars = timeframe === '4h' ? 1800 : timeframe === '1h' ? 1400 : 750;
+    const [candles, dailyCandles] = await Promise.all([
+      fetchPaginatedCandles(symbol, timeframe, primaryBars),
+      timeframe === '1d' ? Promise.resolve(null) : fetchCandles(symbol, '1d', 600),
+    ]);
+
     const wfResult = runWalkForwardOptimization({
       symbol: `${symbol} (${timeframe})`,
       candles,
+      dailyCandles,
       currentWeights: config.weights || DEFAULT_WEIGHTS,
       currentConfidence: Number(config.minConfidenceScore || 60),
     });
 
     const shouldApply = applyIfPassed && wfResult.overfitPassed;
-    const prevVersion = Number(config.strategyVersion || 1);
+    const prevVersion = Number(config.strategyVersion || 4);
     const nextVersion = shouldApply ? prevVersion + 1 : prevVersion;
     const nowIso = new Date().toISOString();
 

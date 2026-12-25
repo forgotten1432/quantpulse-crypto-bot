@@ -183,9 +183,66 @@ export async function fetchTicker24h(symbol) {
   }
 }
 
+export async function fetchPaginatedCandles(symbol, interval = '4h', totalBars = 1000) {
+  const sym = normalizeSymbol(symbol);
+  const target = Math.min(Math.max(Number(totalBars) || 1000, 100), 2500);
+  if (target <= 1000) {
+    return fetchCandles(sym, interval, target);
+  }
+  const cacheKey = `klines_pag:${sym}:${interval}:${target}`;
+  const cached = getCached(cacheKey);
+  if (cached) return cached;
+
+  const out = [];
+  let endTime = undefined;
+  let lastError = null;
+
+  while (out.length < target) {
+    const limit = Math.min(1000, target - out.length);
+    let rows = null;
+    for (const base of BINANCE_ENDPOINTS) {
+      try {
+        const qs = `symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(interval)}&limit=${limit}${endTime ? `&endTime=${endTime}` : ''}`;
+        const data = await fetchJsonWithTimeout(`${base}/klines?${qs}`);
+        if (Array.isArray(data)) {
+          rows = data;
+          break;
+        }
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (!rows || rows.length === 0) break;
+    const parsed = rows.map((r) => ({
+      time: Number(r[0]),
+      open: Number(r[1]),
+      high: Number(r[2]),
+      low: Number(r[3]),
+      close: Number(r[4]),
+      volume: Number(r[5]),
+      closeTime: Number(r[6]),
+      quoteVolume: Number(r[7]),
+    }));
+    out.unshift(...parsed);
+    endTime = parsed[0].time - 1;
+    if (rows.length < limit) break;
+  }
+
+  if (out.length < 100) {
+    // Fallback to single fetchCandles call (which also handles Bybit fallback)
+    try {
+      return await fetchCandles(sym, interval, 1000);
+    } catch (err) {
+      throw new Error(`Paginated candles unavailable for ${sym}: ${lastError?.message || err.message}`);
+    }
+  }
+  setCached(cacheKey, out, CACHE_TTL_MS[interval] || 180_000);
+  return out;
+}
+
 export async function fetchMultiTimeframe(symbol, timeframes = ['15m', '1h', '4h', '1d']) {
   const sym = normalizeSymbol(symbol);
-  const limits = { '15m': 220, '1h': 250, '4h': 250, '1d': 260 };
+  const limits = { '15m': 220, '1h': 250, '4h': 260, '1d': 260 };
   const [ticker, ...series] = await Promise.all([
     fetchTicker24h(sym),
     ...timeframes.map((tf) => fetchCandles(sym, tf, limits[tf] || 220)),
