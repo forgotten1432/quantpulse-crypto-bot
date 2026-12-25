@@ -341,8 +341,8 @@ export function runWalkForwardOptimization({
       name: 'Mevcut Baz Strateji',
       weights: normalizeWeights(currentWeights),
       minConfidenceScore: currentConfidence,
-      slAtrMult: 1.8,
-      tpAtrMult: 3.6,
+      slAtrMult: 2.4,
+      tpAtrMult: 4.8,
     },
     {
       name: 'Trend & Çoklu Zaman Dilimi Odaklı',
@@ -356,8 +356,8 @@ export function runWalkForwardOptimization({
         candlePatterns: 0.05,
       }),
       minConfidenceScore: 58,
-      slAtrMult: 2.0,
-      tpAtrMult: 4.2,
+      slAtrMult: 2.6,
+      tpAtrMult: 5.2,
     },
     {
       name: 'Yapı, Destek/Direnç & Momentum Dengeli',
@@ -371,8 +371,8 @@ export function runWalkForwardOptimization({
         candlePatterns: 0.05,
       }),
       minConfidenceScore: 56,
-      slAtrMult: 1.6,
-      tpAtrMult: 3.2,
+      slAtrMult: 2.2,
+      tpAtrMult: 4.4,
     },
     {
       name: 'Hacim & Volatilite Kırılım Odaklı',
@@ -386,8 +386,8 @@ export function runWalkForwardOptimization({
         candlePatterns: 0.05,
       }),
       minConfidenceScore: 60,
-      slAtrMult: 1.9,
-      tpAtrMult: 3.8,
+      slAtrMult: 2.4,
+      tpAtrMult: 4.8,
     },
   ];
 

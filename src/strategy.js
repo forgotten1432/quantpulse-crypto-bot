@@ -402,13 +402,25 @@ export function analyzeSymbol({
   const rawConfidence = Math.abs(compositeScore) * 0.92 + consensusBonus - opposingPenalty;
   const confidenceScore = round(clamp(rawConfidence, 0, 100), 1);
 
-  // 4. Risk Plan & Quantitative Rule Gates
+  // 4. Risk Plan, Anti-Chasing Extension Filter & Quantitative Rule Gates
   const minConfidence = Number(config.minConfidenceScore ?? 60);
   const minRR = Number(config.minRiskReward ?? 1.8);
-  const slAtrMult = Number(config.slAtrMult ?? 1.8);
-  const tpAtrMult = Number(config.tpAtrMult ?? 3.6);
+  const slAtrMult = Number(config.slAtrMult ?? 2.4);
+  const tpAtrMult = Number(config.tpAtrMult ?? 4.8);
 
-  const stopDistance = Math.max(atr14 * slAtrMult, price * 0.008);
+  // Measure price distance from EMA21 in ATR units to block chasing extended tops/bottoms
+  const extensionAtr = atr14 > 0 ? (price - ema21) / atr14 : 0;
+  let adjustedConfidence = confidenceScore;
+
+  if (regime === 'TRENDING_UP' && extensionAtr >= -0.4 && extensionAtr <= 0.95 && compositeScore >= 28) {
+    adjustedConfidence = round(clamp(adjustedConfidence + 5, 0, 100), 1);
+    reasons.push(`Sağlıklı EMA21 geri çekilme bölgesi (${round(extensionAtr, 2)}× ATR)`);
+  } else if (regime === 'TRENDING_DOWN' && extensionAtr <= 0.4 && extensionAtr >= -0.95 && compositeScore <= -28) {
+    adjustedConfidence = round(clamp(adjustedConfidence + 5, 0, 100), 1);
+    reasons.push(`Sağlıklı düşüş geri çekilme bölgesi (${round(extensionAtr, 2)}× ATR)`);
+  }
+
+  const stopDistance = Math.max(atr14 * slAtrMult, price * 0.012);
   const tpDistance = Math.max(atr14 * tpAtrMult, stopDistance * minRR);
   const riskReward = tpDistance / stopDistance;
 
@@ -418,14 +430,22 @@ export function analyzeSymbol({
 
   if (atrPct > 7.5) {
     reasons.push(`Aşırı volatilite koruması aktif (ATR %${round(atrPct, 2)}) — işlem beklemeye alındı`);
-  } else if (compositeScore >= 28 && confidenceScore >= minConfidence && riskReward >= minRR) {
-    if (counterTrendLong && confidenceScore < 78) {
+  } else if (compositeScore >= 28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
+    if (extensionAtr > 1.55 || bbPercentB > 0.9 || rsi14 > 71) {
+      reasons.push(
+        `Tepede alım engeli: Fiyat EMA21'den +${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — geri çekilme bekleniyor`
+      );
+    } else if (counterTrendLong && adjustedConfidence < 78) {
       reasons.push('Üst zaman dilimleri düşüşte olduğu için düşük güvenli LONG filtrelendi');
     } else {
       action = 'BUY';
     }
-  } else if (compositeScore <= -28 && confidenceScore >= minConfidence && riskReward >= minRR) {
-    if (counterTrendShort && confidenceScore < 78) {
+  } else if (compositeScore <= -28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
+    if (extensionAtr < -1.55 || bbPercentB < 0.1 || rsi14 < 29) {
+      reasons.push(
+        `Dipte satış engeli: Fiyat EMA21'den ${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — tepki bekleniyor`
+      );
+    } else if (counterTrendShort && adjustedConfidence < 78) {
       reasons.push('Üst zaman dilimleri yükselişte olduğu için düşük güvenli SHORT filtrelendi');
     } else {
       action = 'SELL';
@@ -447,7 +467,7 @@ export function analyzeSymbol({
     regime,
     action,
     compositeScore: round(compositeScore, 1),
-    confidenceScore,
+    confidenceScore: adjustedConfidence,
     indicators: {
       rsi14: round(rsi14, 2),
       rsiDivergence: rsiDiv,
@@ -455,6 +475,7 @@ export function analyzeSymbol({
       adx14: round(adx14, 2),
       atr14: round(atr14, price > 100 ? 2 : 5),
       atrPct: round(atrPct, 2),
+      extensionAtr: round(extensionAtr, 2),
       ema9: round(ema9, price > 100 ? 2 : 5),
       ema21: round(ema21, price > 100 ? 2 : 5),
       ema50: round(ema50, price > 100 ? 2 : 5),
@@ -507,7 +528,7 @@ export function calculatePositionSize({
   entryPrice,
   stopLoss,
   riskPerTradePct = 1.5,
-  maxAllocationPct = 28,
+  maxAllocationPct = 22,
 }) {
   const stopDist = Math.abs(entryPrice - stopLoss);
   if (stopDist <= 0 || entryPrice <= 0 || cashUsd <= 20) {
