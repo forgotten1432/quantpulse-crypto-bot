@@ -7,6 +7,11 @@
 
 import { fetchMultiTimeframe, normalizeSymbol } from './exchange.js';
 import {
+  buildSymbolNewsContext,
+  fetchFundingRate,
+  getSharedMarketSentiment,
+} from './newsSentiment.js';
+import {
   DEFAULT_REGIME_MULTIPLIERS,
   DEFAULT_SYMBOLS,
   DEFAULT_WEIGHTS,
@@ -51,7 +56,7 @@ export function createDefaultBotConfig(ownerId) {
 }
 
 /**
- * Run a complete live multi-timeframe technical scan and paper-trading cycle for one user.
+ * Run a complete live multi-timeframe technical + news/sentiment scan and paper-trading cycle for one user.
  */
 export async function executePaperScanCycle(db, ownerId) {
   const configRef = db.collection('botConfigs').doc(ownerId);
@@ -66,16 +71,27 @@ export async function executePaperScanCycle(db, ownerId) {
     : DEFAULT_SYMBOLS;
   const timeframes = ['15m', '1h', '4h', '1d'];
 
-  // Fetch existing open and closed positions for this owner
-  const posSnap = await db.collection('paperPositions').where('ownerId', '==', ownerId).get();
+  // Fetch existing positions & shared macro news/Fear&Greed concurrently
+  const [posSnap, sharedSentiment] = await Promise.all([
+    db.collection('paperPositions').where('ownerId', '==', ownerId).get(),
+    getSharedMarketSentiment(),
+  ]);
   const allPositions = posSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const openPositions = allPositions.filter((p) => p.status === 'OPEN');
   const closedPositions = allPositions.filter((p) => p.status === 'CLOSED');
 
-  // Scan all symbols concurrently and retain 15m candles for exact intrabar SL/TP order fill simulation
+  // Scan all symbols concurrently with multi-timeframe candles + live funding rate + news sentiment
   const marketResults = await Promise.allSettled(
     symbols.map(async (sym) => {
-      const mtf = await fetchMultiTimeframe(sym, timeframes);
+      const [mtf, funding] = await Promise.all([
+        fetchMultiTimeframe(sym, timeframes),
+        fetchFundingRate(sym),
+      ]);
+      const newsContext = buildSymbolNewsContext({
+        symbol: sym,
+        sharedSentiment,
+        funding,
+      });
       const analysis = analyzeSymbol({
         symbol: sym,
         ticker: mtf.ticker,
@@ -83,6 +99,7 @@ export async function executePaperScanCycle(db, ownerId) {
         weights: config.weights || DEFAULT_WEIGHTS,
         regimeMultipliers: config.regimeMultipliers || DEFAULT_REGIME_MULTIPLIERS,
         config,
+        newsContext,
       });
       return { analysis, candles15m: mtf.candlesByTf['15m'] || [] };
     })
@@ -394,6 +411,7 @@ export async function executePaperScanCycle(db, ownerId) {
       moduleScores: sig.moduleScores,
       timeframeAlignment: sig.timeframeAlignment,
       supportResistance: sig.supportResistance,
+      newsContext: sig.newsContext || null,
       tradePlan: sig.tradePlan,
       reasons: sig.reasons,
       strategyVersion: Number(config.strategyVersion || 1),

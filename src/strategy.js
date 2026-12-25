@@ -33,13 +33,14 @@ export const DEFAULT_SYMBOLS = [
 ];
 
 export const DEFAULT_WEIGHTS = {
-  trend: 0.24,
-  momentum: 0.18,
-  volatility: 0.12,
-  volume: 0.14,
-  structure: 0.12,
-  mtfAlignment: 0.14,
-  candlePatterns: 0.06,
+  trend: 0.22,
+  momentum: 0.16,
+  volatility: 0.11,
+  volume: 0.13,
+  structure: 0.11,
+  mtfAlignment: 0.12,
+  candlePatterns: 0.05,
+  newsSentiment: 0.10,
 };
 
 export const DEFAULT_REGIME_MULTIPLIERS = {
@@ -51,6 +52,7 @@ export const DEFAULT_REGIME_MULTIPLIERS = {
     structure: 1.0,
     mtfAlignment: 1.25,
     candlePatterns: 0.85,
+    newsSentiment: 1.0,
   },
   TRENDING_DOWN: {
     trend: 1.25,
@@ -60,6 +62,7 @@ export const DEFAULT_REGIME_MULTIPLIERS = {
     structure: 1.0,
     mtfAlignment: 1.25,
     candlePatterns: 0.85,
+    newsSentiment: 1.05,
   },
   RANGING: {
     trend: 0.65,
@@ -69,6 +72,7 @@ export const DEFAULT_REGIME_MULTIPLIERS = {
     structure: 1.35,
     mtfAlignment: 0.75,
     candlePatterns: 1.2,
+    newsSentiment: 0.95,
   },
   HIGH_VOLATILITY: {
     trend: 0.95,
@@ -78,6 +82,7 @@ export const DEFAULT_REGIME_MULTIPLIERS = {
     structure: 1.15,
     mtfAlignment: 1.15,
     candlePatterns: 0.8,
+    newsSentiment: 1.35,
   },
 };
 
@@ -144,6 +149,7 @@ export function analyzeSymbol({
   weights = DEFAULT_WEIGHTS,
   regimeMultipliers = DEFAULT_REGIME_MULTIPLIERS,
   config = {},
+  newsContext = null,
 }) {
   const primaryTf = candlesByTf['1h'] ? '1h' : Object.keys(candlesByTf)[0];
   const candles = candlesByTf[primaryTf];
@@ -358,6 +364,13 @@ export function analyzeSymbol({
   }
   candleScore = clamp(candleScore, -100, 100);
 
+  // Module H: Live News Sentiment, Fear & Greed, Funding Rate & Shock Veto
+  const newsScore = Number(newsContext?.score ?? 0);
+  const shockVeto = newsContext?.shockVeto || 'NONE';
+  if (Array.isArray(newsContext?.reasons)) {
+    for (const r of newsContext.reasons) reasons.push(r);
+  }
+
   const moduleScores = {
     trend: round(trendScore, 1),
     momentum: round(momentumScore, 1),
@@ -366,20 +379,21 @@ export function analyzeSymbol({
     structure: round(structureScore, 1),
     mtfAlignment: round(mtfAlignmentScore, 1),
     candlePatterns: round(candleScore, 1),
+    newsSentiment: round(newsScore, 1),
   };
 
   // 3. Regime-Adjusted Adaptive Weighted Fusion
-  // Core continuous modules are always weighted; sparse event modules (volatility,
-  // structure, candlePatterns) enter the denominator only when triggered (|score| >= 5)
-  // so quiet candles do not artificially dilute strong aligned trend+volume+MTF setups,
-  // while active opposing levels (e.g. resistance rejection) still penalize the score.
+  // Core continuous modules are always weighted; sparse event/context modules (volatility,
+  // structure, candlePatterns, newsSentiment) enter the denominator only when active
+  // (|score| >= 5) so quiet candles/neutral news never dilute strong aligned setups,
+  // while active resistance or negative news/crowded funding still penalize the score.
   const CORE_MODULES = new Set(['trend', 'momentum', 'volume', 'mtfAlignment']);
   const mults = regimeMultipliers?.[regime] || DEFAULT_REGIME_MULTIPLIERS[regime];
   let weightedSum = 0;
   let totalWeight = 0;
   let activeModules = 0;
   for (const key of Object.keys(DEFAULT_WEIGHTS)) {
-    const scoreVal = moduleScores[key];
+    const scoreVal = moduleScores[key] ?? 0;
     const isActive = CORE_MODULES.has(key) || Math.abs(scoreVal) >= 5;
     if (!isActive) continue;
     activeModules += 1;
@@ -402,7 +416,7 @@ export function analyzeSymbol({
   const rawConfidence = Math.abs(compositeScore) * 0.92 + consensusBonus - opposingPenalty;
   const confidenceScore = round(clamp(rawConfidence, 0, 100), 1);
 
-  // 4. Risk Plan, Anti-Chasing Extension Filter & Quantitative Rule Gates
+  // 4. Risk Plan, Anti-Chasing Extension Filter, News Shock Veto & Quantitative Rule Gates
   const minConfidence = Number(config.minConfidenceScore ?? 60);
   const minRR = Number(config.minRiskReward ?? 1.8);
   const slAtrMult = Number(config.slAtrMult ?? 2.4);
@@ -431,7 +445,9 @@ export function analyzeSymbol({
   if (atrPct > 7.5) {
     reasons.push(`Aşırı volatilite koruması aktif (ATR %${round(atrPct, 2)}) — işlem beklemeye alındı`);
   } else if (compositeScore >= 28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
-    if (extensionAtr > 1.55 || bbPercentB > 0.9 || rsi14 > 71) {
+    if (shockVeto === 'BLOCK_LONG') {
+      reasons.push('Kritik negatif haber vetosu nedeniyle LONG engellendi');
+    } else if (extensionAtr > 1.55 || bbPercentB > 0.9 || rsi14 > 71) {
       reasons.push(
         `Tepede alım engeli: Fiyat EMA21'den +${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — geri çekilme bekleniyor`
       );
@@ -441,7 +457,9 @@ export function analyzeSymbol({
       action = 'BUY';
     }
   } else if (compositeScore <= -28 && adjustedConfidence >= minConfidence && riskReward >= minRR) {
-    if (extensionAtr < -1.55 || bbPercentB < 0.1 || rsi14 < 29) {
+    if (shockVeto === 'BLOCK_SHORT') {
+      reasons.push('Kritik pozitif haber katalizörü nedeniyle SHORT engellendi');
+    } else if (extensionAtr < -1.55 || bbPercentB < 0.1 || rsi14 < 29) {
       reasons.push(
         `Dipte satış engeli: Fiyat EMA21'den ${round(extensionAtr, 2)}× ATR uzaklaştı (RSI ${round(rsi14, 1)}) — tepki bekleniyor`
       );
@@ -476,6 +494,8 @@ export function analyzeSymbol({
       atr14: round(atr14, price > 100 ? 2 : 5),
       atrPct: round(atrPct, 2),
       extensionAtr: round(extensionAtr, 2),
+      fundingRatePct: Number(newsContext?.fundingRatePct ?? 0),
+      fearGreedValue: Number(newsContext?.fearGreed?.value ?? 50),
       ema9: round(ema9, price > 100 ? 2 : 5),
       ema21: round(ema21, price > 100 ? 2 : 5),
       ema50: round(ema50, price > 100 ? 2 : 5),
@@ -501,13 +521,25 @@ export function analyzeSymbol({
       '1d': tf1d.bias,
     },
     supportResistance: sr,
+    newsContext: newsContext
+      ? {
+          score: newsContext.score,
+          newsScore: newsContext.newsScore,
+          shockVeto: newsContext.shockVeto,
+          vetoHeadline: newsContext.vetoHeadline,
+          fearGreed: newsContext.fearGreed,
+          fundingRatePct: newsContext.fundingRatePct,
+          headlineCount: newsContext.headlineCount,
+          headlines: newsContext.headlines,
+        }
+      : null,
     tradePlan: {
       stopLoss: round(stopLoss, price > 100 ? 2 : 5),
       takeProfit: round(takeProfit, price > 100 ? 2 : 5),
       atrDistance: round(atr14, price > 100 ? 2 : 5),
       riskReward: round(riskReward, 2),
     },
-    reasons: reasons.slice(0, 5),
+    reasons: reasons.slice(0, 6),
     recentCandles: candles.slice(-48).map((c) => ({
       time: c.time,
       open: c.open,

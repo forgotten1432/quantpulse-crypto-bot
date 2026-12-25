@@ -48,6 +48,7 @@ const MODULE_LABELS = {
   structure: 'Piyasa Yapısı (Destek/Direnç + BOS)',
   mtfAlignment: 'Üst Zaman Dilimi Uyumu (15d / 1s / 4s / 1g)',
   candlePatterns: 'Mum Formasyonları (Engulfing / Pin Bar)',
+  newsSentiment: 'Haberler, Fear & Greed ve Vadeli Fonlama',
 };
 
 const REGIME_LABELS = {
@@ -492,7 +493,7 @@ export default function App() {
     }
   };
 
-  // Merge live preview candles with user's persisted signals so detail chart is always rich
+  // Merge live preview candles & news context with user's persisted signals
   const mergedSignals = useMemo(() => {
     const previewMap = new Map(previewSignals.map((s) => [s.symbol, s]));
     if (savedSignals.length === 0) return previewSignals;
@@ -500,6 +501,7 @@ export default function App() {
       .map((s) => ({
         ...s,
         recentCandles: previewMap.get(s.symbol)?.recentCandles || [],
+        newsContext: s.newsContext || previewMap.get(s.symbol)?.newsContext || null,
       }))
       .sort((a, b) => Math.abs(b.compositeScore || 0) - Math.abs(a.compositeScore || 0));
   }, [previewSignals, savedSignals]);
@@ -881,17 +883,63 @@ export default function App() {
                   symbol={activeSignal.symbol}
                 />
 
-                <h4 style={{ margin: '16px 0 8px', fontSize: '0.88rem' }}>Tahminin Dayandığı Teknik Kurallar</h4>
+                <h4 style={{ margin: '16px 0 8px', fontSize: '0.88rem' }}>Tahminin Dayandığı Teknik & Haber Kuralları</h4>
                 <ul className="reason-list">
                   {(activeSignal.reasons || []).map((r, i) => (
                     <li key={i}>{r}</li>
                   ))}
                 </ul>
+
+                {activeSignal.newsContext && (
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <h4 style={{ margin: 0, fontSize: '0.88rem' }}>
+                        Canlı Haber Akışı & Şok Koruması ({activeSignal.newsContext.headlineCount || 0} ilgili haber)
+                      </h4>
+                      {activeSignal.newsContext.shockVeto && activeSignal.newsContext.shockVeto !== 'NONE' ? (
+                        <span className="badge badge-bear">
+                          <AlertTriangle size={12} /> VETO AKTİF: {activeSignal.newsContext.shockVeto}
+                        </span>
+                      ) : (
+                        <span className="badge badge-bull">Şok Vetosu: Temiz</span>
+                      )}
+                    </div>
+                    {activeSignal.newsContext.headlines?.length > 0 ? (
+                      <div className="news-list">
+                        {activeSignal.newsContext.headlines.map((h, idx) => (
+                          <div key={idx} className="news-item">
+                            <div>
+                              {h.link ? (
+                                <a href={h.link} target="_blank" rel="noopener noreferrer" className="news-link">
+                                  {h.title}
+                                </a>
+                              ) : (
+                                <span className="news-link">{h.title}</span>
+                              )}
+                              <div className="news-meta mono">
+                                {h.source} • {h.scope} • {h.ageHours}s önce
+                              </div>
+                            </div>
+                            <span
+                              className={`badge ${h.sentiment === 'BULLISH' ? 'badge-bull' : h.sentiment === 'BEARISH' ? 'badge-bear' : 'badge-neutral'}`}
+                            >
+                              {h.sentiment === 'BULLISH' ? 'POZİTİF' : h.sentiment === 'BEARISH' ? 'NEGATİF' : 'NÖTR'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-muted" style={{ fontSize: '0.82rem', margin: '6px 0 0' }}>
+                        Son 48 saatte bu pariteyle doğrudan eşleşen kritik haber başlığı bulunmadı.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="card">
                 <div className="card-header">
-                  <h3 className="card-title">7 Modüllü Teknik Skor Dağılımı</h3>
+                  <h3 className="card-title">8 Modüllü Teknik & Haber Skor Dağılımı</h3>
                   <span className="badge badge-accent">Güven %{activeSignal.confidenceScore}</span>
                 </div>
 
@@ -919,11 +967,26 @@ export default function App() {
                   })}
                 </div>
 
-                <h4 style={{ margin: '16px 0 8px', fontSize: '0.88rem' }}>Ham İndikatör Okumaları</h4>
+                <h4 style={{ margin: '16px 0 8px', fontSize: '0.88rem' }}>Ham İndikatör & Piyasa Duyarlılığı Okumaları</h4>
                 <div className="indicator-grid mono">
                   <div className="ind-box">
-                    <div className="ind-label">RSI(14) / Uyumsuzluk</div>
-                    <div className="ind-val">{activeSignal.indicators?.rsi14} · {activeSignal.indicators?.rsiDivergence === 'NONE' ? 'Yok' : activeSignal.indicators?.rsiDivergence}</div>
+                    <div className="ind-label">Fear & Greed Endeksi</div>
+                    <div className="ind-val">
+                      {activeSignal.newsContext?.fearGreed?.value ?? activeSignal.indicators?.fearGreedValue ?? 50} ·{' '}
+                      {activeSignal.newsContext?.fearGreed?.classification || 'Neutral'}
+                    </div>
+                  </div>
+                  <div className="ind-box">
+                    <div className="ind-label">Vadeli Fonlama (8s)</div>
+                    <div className="ind-val">
+                      {Number(activeSignal.newsContext?.fundingRatePct ?? activeSignal.indicators?.fundingRatePct ?? 0).toFixed(4)}%
+                    </div>
+                  </div>
+                  <div className="ind-box">
+                    <div className="ind-label">RSI(14) / EMA21 Uzama</div>
+                    <div className="ind-val">
+                      {activeSignal.indicators?.rsi14} · {activeSignal.indicators?.extensionAtr ?? 0}×ATR
+                    </div>
                   </div>
                   <div className="ind-box">
                     <div className="ind-label">ADX(14) / Supertrend</div>

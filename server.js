@@ -14,6 +14,11 @@ import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 
 import { fetchCandles, fetchMultiTimeframe, normalizeSymbol } from './src/exchange.js';
 import {
+  buildSymbolNewsContext,
+  fetchFundingRate,
+  getSharedMarketSentiment,
+} from './src/newsSentiment.js';
+import {
   DEFAULT_REGIME_MULTIPLIERS,
   DEFAULT_SYMBOLS,
   DEFAULT_WEIGHTS,
@@ -78,8 +83,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 /**
- * Public read-only live market technical preview (allows visitors to explore live Binance
- * multi-timeframe analysis before signing in — zero Firestore reads).
+ * Public read-only live market technical + news sentiment preview (zero Firestore reads).
  */
 app.get('/api/market/preview', async (req, res) => {
   try {
@@ -91,15 +95,26 @@ app.get('/api/market/preview', async (req, res) => {
           .slice(0, 8)
       : DEFAULT_SYMBOLS;
 
+    const sharedSentiment = await getSharedMarketSentiment();
+
     const results = await Promise.allSettled(
       requested.map(async (sym) => {
-        const mtf = await fetchMultiTimeframe(sym, ['15m', '1h', '4h', '1d']);
+        const [mtf, funding] = await Promise.all([
+          fetchMultiTimeframe(sym, ['15m', '1h', '4h', '1d']),
+          fetchFundingRate(sym),
+        ]);
+        const newsContext = buildSymbolNewsContext({
+          symbol: sym,
+          sharedSentiment,
+          funding,
+        });
         return analyzeSymbol({
           symbol: sym,
           ticker: mtf.ticker,
           candlesByTf: mtf.candlesByTf,
           weights: DEFAULT_WEIGHTS,
           regimeMultipliers: DEFAULT_REGIME_MULTIPLIERS,
+          newsContext,
         });
       })
     );
@@ -112,6 +127,7 @@ app.get('/api/market/preview', async (req, res) => {
     res.json({
       signals,
       errors,
+      fearGreed: sharedSentiment.fearGreed,
       weights: DEFAULT_WEIGHTS,
       timestamp: new Date().toISOString(),
     });
